@@ -28,6 +28,7 @@ const Configuracoes = React.lazy(() => import('./pages/Logistica/Configuracoes/C
 const RotaColeta = React.lazy(() => import('./pages/Logistica/RotaColeta/RotaColeta'));
 const VisaoGeralEstoque = React.lazy(() => import('./pages/Logistica/VisaoGeralEstoque/VisaoGeralEstoque'));
 const TransferenciaEstoque = React.lazy(() => import('./pages/Logistica/TransferenciaEstoque/TransferenciaEstoque'));
+const AproveitamentoEstoque = React.lazy(() => import('./pages/Logistica/AproveitamentoEstoque/AproveitamentoEstoque'));
 
 // --- CLIENTE ---
 const FazerSolicitacao = React.lazy(() => import('./pages/Cliente/FazerSolicitacao/FazerSolicitacao'));
@@ -51,69 +52,64 @@ const Lazy = (Component, props = {}) => (
   </Suspense>
 );
 
-
 export const router = createBrowserRouter([
-  { path: "/", element: <CentralDeOperacoes /> },
-  { path: "/login", element: <LoginLogistica /> },
-  { path: "/esqueci-senha", element: Lazy(EsqueciSenha) },
-  { path: "/redefinir-senha", element: Lazy(RedefinirSenha) },
+  { path: '/', element: <CentralDeOperacoes /> },
+  { path: '/login', element: <LoginLogistica /> },
+  { path: '/esqueci-senha', element: Lazy(EsqueciSenha) },
+  { path: '/redefinir-senha', element: Lazy(RedefinirSenha) },
 
   // ==========================================
-  // 🟢 ÁREA DO CLIENTE (AGORA PÚBLICA / LIVRE DE LOGIN)
+  // ÁREA DO CLIENTE
   // ==========================================
   {
-    path: "/cliente",
-    element: <AppLayout modulo="cliente" />, 
+    path: '/cliente',
+    element: <AppLayout modulo="cliente" />,
     children: [
-      // 1. ROTA LIVRE: A consulta de estoque permite a visualização de "TODOS"
-      { path: "consulta-estoque", element: Lazy(VisaoGeralEstoque, { perfil: "cliente" }) },
-      
-      // 2. ROTAS RESTRITAS: O nosso guardião envolve as páginas que exigem uma filial específica
+      { path: 'consulta-estoque', element: Lazy(VisaoGeralEstoque, { perfil: 'cliente' }) },
       {
         element: <RequerFilialEspecifica />,
         children: [
-          { path: "fazer-solicitacao", element: Lazy(FazerSolicitacao) },
-          { path: "acompanhamento-solicitacoes", element: Lazy(AcompanhamentoSolicitacoes, { perfil: "cliente" }) },
-          { path: "rastreabilidade", element: Lazy(Traceabilly, { perfil: "cliente" }) }
+          { path: 'fazer-solicitacao', element: Lazy(FazerSolicitacao) },
+          { path: 'acompanhamento-solicitacoes', element: Lazy(AcompanhamentoSolicitacoes, { perfil: 'cliente' }) },
+          { path: 'rastreabilidade', element: Lazy(Traceabilly, { perfil: 'cliente' }) }
         ]
       }
     ]
   },
 
   // ==========================================
-  // 🔴 ÁREA DA LOGÍSTICA (PROTEGIDA!)
+  // ÁREA DA LOGÍSTICA
   // ==========================================
   {
-    path: "/logistica",
-    // 🛡️ 1º Escudo: O utilizador TEM de ser da logística (Operador, Líder ou ADM)
+    path: '/logistica',
     element: <ProtectedRoute allowedRoles={['OPERADOR', 'LIDER', 'ADM']} />,
     children: [
       {
         element: <AppLayout modulo="logistica" />,
         children: [
+          // Rotas de acesso a Operador, Líder e ADM
+          { path: 'entrada-estoque', element: Lazy(EntradaEstoque) },
+          { path: 'formatacao-sap', element: Lazy(FormatacaoSAP) },
+          { path: 'traceabilly', element: Lazy(Traceabilly, { perfil: 'logistica' }) },
+          { path: 'painel', element: Lazy(AcompanhamentoSolicitacoes, { perfil: 'logistica' }) },
+          { path: 'visao-geral', element: Lazy(VisaoGeralEstoque) },
+          { path: 'transferencia-estoque', element: Lazy(TransferenciaEstoque) },
 
-          // --- ROTAS NÍVEL 1 (Acesso de Operador, Líder e ADM) ---
-          { path: "entrada-estoque", element: Lazy(EntradaEstoque) },
-          { path: "formatacao-sap", element: Lazy(FormatacaoSAP) },
-          { path: "traceabilly", element: Lazy(Traceabilly, { perfil: "logistica" }) },
-          { path: "painel", element: Lazy(AcompanhamentoSolicitacoes, { perfil: "logistica" }) },
-          { path: "visao-geral", element: Lazy(VisaoGeralEstoque) },
-          { path: "transferencia-estoque", element: Lazy(TransferenciaEstoque) },
-
+          // Rotas de acesso a Líder e ADM
           {
-            // 🛡️ 2º Escudo: A partir daqui, Operador é barrado! Só Líder e ADM passam.
             element: <ProtectedRoute allowedRoles={['LIDER', 'ADM']} />,
             children: [
-              { path: "dashboard", element: Lazy(Dashboard) },
-              { path: "PainelAprovacao", element: Lazy(PainelAprovacao) },
-              { path: "exportar", element: Lazy(ExportarDados) },
-              { path: "rota-coleta", element: Lazy(RotaColeta) },
+              { path: 'dashboard', element: Lazy(Dashboard) },
+              { path: 'PainelAprovacao', element: Lazy(PainelAprovacao) },
+              { path: 'exportar', element: Lazy(ExportarDados) },
+              { path: 'rota-coleta', element: Lazy(RotaColeta) },
 
+              // Rotas exclusivas de ADM
               {
-                // 🛡️ 3º Escudo: A partir daqui, Líder é barrado! Só ADM entra.
                 element: <ProtectedRoute allowedRoles={['ADM']} />,
                 children: [
-                  { path: "configuracoes", element: Lazy(Configuracoes) }
+                  { path: 'configuracoes', element: Lazy(Configuracoes) },
+                  { path: 'aproveitamento-estoque', element: Lazy(AproveitamentoEstoque) }
                 ]
               }
             ]
