@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useContext, useMemo, useCallback } from 'react';
 import {
   Lock, FileText, Search, CheckSquare, Square, Download,
-  ArrowRight, Loader2, Filter, ChevronLeft, ChevronRight, MapPin, CalendarDays
+  ArrowRight, Loader2, Filter, ChevronLeft, ChevronRight, MapPin, CalendarDays, Box
 } from 'lucide-react';
 import ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
@@ -72,6 +72,20 @@ const converterNumero = (valor) => {
 
   const numero = Number(texto);
   return Number.isFinite(numero) ? numero : null;
+};
+
+const obterPrecoConsolidado = (...valores) => {
+  const candidatos = valores
+    .filter((valor) => {
+      if (valor === undefined || valor === null) return false;
+      const texto = String(valor).trim();
+      return texto !== '' && texto !== '-' && texto !== '—' && texto.toLowerCase() !== 'null';
+    })
+    .map(converterNumero)
+    .filter((valor) => valor !== null);
+
+  // Um zero antigo no item não deve esconder um preço válido do estoque.
+  return candidatos.find((valor) => valor > 0) ?? candidatos[0] ?? null;
 };
 
 const formatarMesSelecionado = (mes) => {
@@ -161,17 +175,17 @@ export default function AproveitamentoEstoque() {
 
         if (!ativo) return;
 
-const operacoesAprovadas = todasSolicitacoes.filter((solicitacao) => (
-  [
-    'Transferencia WBS',
-    'Transfer. WBS',
-    'Transferência WBS'
-  ].includes(String(solicitacao.tipo || '').trim())
-  && ['Em Separação', 'Concluído'].includes(solicitacao.status)
-  && solicitacao.pl
-  && solicitacao.pl !== '-'
-  && solicitacao.pl !== '—'
-));
+        const operacoesAprovadas = todasSolicitacoes.filter((solicitacao) => (
+          [
+            'Transferencia WBS',
+            'Transfer. WBS',
+            'Transferência WBS'
+          ].includes(String(solicitacao.tipo || '').trim())
+          && ['Em Separação', 'Concluído'].includes(solicitacao.status)
+          && solicitacao.pl
+          && solicitacao.pl !== '-'
+          && solicitacao.pl !== '—'
+        ));
 
         setSolicitacoes(operacoesAprovadas);
 
@@ -262,7 +276,13 @@ const operacoesAprovadas = todasSolicitacoes.filter((solicitacao) => (
 
   const itensConsolidados = useMemo(() => {
     const itens = [];
-    const estoquePorId = new Map(estoqueGlobal.map((registro) => [registro.id, registro]));
+
+    const estoquePorId = new Map(
+      estoqueGlobal.map((registro) => [String(registro.id), registro])
+    );
+
+    const normalizarCodigo = (valor) =>
+      String(valor ?? '').trim().toUpperCase();
 
     solicitacoes.forEach((sol) => {
       const idReal = sol.idOriginal || sol.id;
@@ -270,11 +290,64 @@ const operacoesAprovadas = todasSolicitacoes.filter((solicitacao) => (
 
       const wbsPartes = String(sol.wbs || '').split('➔');
       const wbsOrigem = wbsPartes.length > 1 ? wbsPartes[0].trim() : '-';
-      const wbsDestino = wbsPartes.length > 1 ? wbsPartes[1].trim() : String(sol.wbs || '-');
+      const wbsDestino = wbsPartes.length > 1
+        ? wbsPartes[1].trim()
+        : String(sol.wbs || '-');
 
       sol.itens.forEach((item) => {
-        const itemFisico = item.estoque_id ? estoquePorId.get(item.estoque_id) : null;
-        const preco = obterValorValido(item.valor_unitario_manual, itemFisico?.valor_unitario);
+        const sapBusca = normalizarCodigo(obterValorValido(
+          item.desenho_sap_manual,
+          item.desenho_sap,
+          item.desenhoSAP
+        ));
+        const pnBusca = normalizarCodigo(obterValorValido(
+          item.part_number_manual,
+          item.part_number,
+          item.numPecaFabricante,
+          item.pn
+        ));
+
+        // Primeiro tenta o vínculo direto salvo na solicitação.
+        let itemFisico = item.estoque_id
+          ? estoquePorId.get(String(item.estoque_id))
+          : null;
+
+        // Solicitações antigas podem não ter o estoque_id preenchido.
+        // Nesse caso, procura pelo SAP/Part Number na filial de origem,
+        // dando preferência ao WBS de origem da transferência.
+        if (!itemFisico && (sapBusca || pnBusca)) {
+          const correspondeMaterial = (registro) => {
+            const sapEstoque = normalizarCodigo(registro.desenho_sap);
+            const pnEstoque = normalizarCodigo(registro.part_number);
+            return Boolean(
+              (sapBusca && sapEstoque === sapBusca) ||
+              (pnBusca && pnEstoque === pnBusca)
+            );
+          };
+
+          const mesmaFilial = estoqueGlobal.filter((registro) =>
+            String(registro.filial_id || '') === String(sol.filial || '') &&
+            correspondeMaterial(registro)
+          );
+
+          const wbsOrigemNormalizada = normalizarCodigo(wbsOrigem);
+          itemFisico = mesmaFilial.find((registro) =>
+            wbsOrigemNormalizada &&
+            normalizarCodigo(registro.wbs) === wbsOrigemNormalizada
+          ) || mesmaFilial[0];
+
+          if (!itemFisico) {
+            itemFisico = estoqueGlobal.find(correspondeMaterial) || null;
+          }
+        }
+
+        const preco = obterPrecoConsolidado(
+          item.valor_unitario_manual,
+          item.valor_unitario,
+          item.poNetPrice,
+          item.val,
+          itemFisico?.valor_unitario
+        );
 
         itens.push({
           ...item,
@@ -285,20 +358,50 @@ const operacoesAprovadas = todasSolicitacoes.filter((solicitacao) => (
           wbs_origem: wbsOrigem,
           wbs_destino: wbsDestino,
           filial_origem: sol.filial || '-',
-          desenho_sap_manual: obterValorValido(item.desenho_sap_manual || item.desenho_sap, itemFisico?.desenho_sap),
-          part_number_manual: obterValorValido(item.part_number_manual || item.part_number, itemFisico?.part_number),
-          descricao_manual: obterValorValido(item.descricao_manual || item.descricao, itemFisico?.descricao),
+
+          desenho_sap_manual: obterValorValido(
+            item.desenho_sap_manual,
+            item.desenho_sap,
+            item.desenhoSAP,
+            itemFisico?.desenho_sap
+          ),
+          part_number_manual: obterValorValido(
+            item.part_number_manual,
+            item.part_number,
+            item.numPecaFabricante,
+            item.pn,
+            itemFisico?.part_number
+          ),
+          descricao_manual: obterValorValido(
+            item.descricao_manual,
+            item.descricao,
+            item.materialDescription,
+            item.desc,
+            itemFisico?.descricao
+          ),
           referencia: obterValorValido(item.referencia, itemFisico?.referencia),
           fornecedor: obterValorValido(item.fornecedor, itemFisico?.fornecedor),
-          nf_entrada: obterValorValido(item.nf_entrada, itemFisico?.nf_entrada),
+          nf_entrada: obterValorValido(
+            item.nf_entrada,
+            item.nfEntrada,
+            itemFisico?.nf_entrada
+          ),
           nome_projeto: obterValorValido(item.nome_projeto, itemFisico?.nome_projeto),
           emissao_nf: obterValorValido(item.emissao_nf, itemFisico?.emissao_nf),
           receb_nf: obterValorValido(item.receb_nf, itemFisico?.receb_nf),
-          documento_compras: obterValorValido(item.documento_compras, itemFisico?.documento_compras),
+          documento_compras: obterValorValido(
+            item.documento_compras,
+            itemFisico?.documento_compras
+          ),
           valor_unitario_manual: preco,
           centro: obterValorValido(item.centro, itemFisico?.centro),
           deposito: obterValorValido(item.deposito, itemFisico?.deposito),
-          unidade_medida_manual: obterValorValido(item.unidade_medida_manual, itemFisico?.unidade_medida) || 'Unid'
+          unidade_medida_manual: obterValorValido(
+            item.unidade_medida_manual,
+            item.unidade_medida,
+            item.unidadeMedida,
+            itemFisico?.unidade_medida
+          ) || 'Unid'
         });
       });
     });
