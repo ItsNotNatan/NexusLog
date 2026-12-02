@@ -161,18 +161,17 @@ export default function AproveitamentoEstoque() {
 
         if (!ativo) return;
 
-        const operacoesAprovadas = todasSolicitacoes.filter((solicitacao) => (
-          [
-            'Material',
-            'Transferencia WBS',
-            'Transfer. WBS',
-            'Crossdocking'
-          ].includes(solicitacao.tipo)
-          && ['Em Separação', 'Concluído'].includes(solicitacao.status)
-          && solicitacao.pl
-          && solicitacao.pl !== '-'
-          && solicitacao.pl !== '—'
-        ));
+const operacoesAprovadas = todasSolicitacoes.filter((solicitacao) => (
+  [
+    'Transferencia WBS',
+    'Transfer. WBS',
+    'Transferência WBS'
+  ].includes(String(solicitacao.tipo || '').trim())
+  && ['Em Separação', 'Concluído'].includes(solicitacao.status)
+  && solicitacao.pl
+  && solicitacao.pl !== '-'
+  && solicitacao.pl !== '—'
+));
 
         setSolicitacoes(operacoesAprovadas);
 
