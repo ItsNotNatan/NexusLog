@@ -316,7 +316,7 @@ const obterSolicitacaoDetalhada = async (id) => {
     ps: sol.ps,
     tipo: sol.tipo,
     nfCrossdocking: nfCross,
-      documento_compras: sol.documento_compras || '',
+    documento_compras: sol.documento_compras || '',
     solicitante: sol.nome_solicitante || 'Não informado',
     wbs: wbsExibicao,
     wbs_origem: sol.wbs_origem,
@@ -352,6 +352,20 @@ const limparValor = (valorFront) => {
   if (v.includes('.') && v.includes(',')) v = v.replace(/\./g, '').replace(',', '.');
   else if (v.includes(',')) v = v.replace(',', '.');
   return parseFloat(v) || 0;
+};
+
+// Prioriza preços positivos e usa zero apenas quando não existe outro valor válido.
+// Isso evita que um zero antigo esconda o preço disponível no registro de estoque.
+const obterPrecoInformado = (...valores) => {
+  const candidatos = valores
+    .filter((valor) => {
+      if (valor === undefined || valor === null) return false;
+      const texto = String(valor).trim();
+      return texto !== '' && texto !== '-' && texto !== '—' && texto.toLowerCase() !== 'null';
+    })
+    .map(limparValor);
+
+  return candidatos.find((valor) => valor > 0) ?? candidatos[0] ?? 0;
 };
 
 const criarMaterial = async (solicitante, itens, anexos) => {
@@ -390,9 +404,14 @@ const criarMaterial = async (solicitante, itens, anexos) => {
 };
 
 const criarTransferencia = async (solicitante, itens, anexos) => {
+  const itensRecebidos = Array.isArray(itens) ? itens : [];
+
   let wbsOrig = null;
-  if (itens && itens.length > 0) {
-    wbsOrig = itens[0].wbsOrigem || itens[0].wbs || itens[0].wbs_element || null;
+  if (itensRecebidos.length > 0) {
+    wbsOrig = itensRecebidos[0].wbsOrigem ||
+      itensRecebidos[0].wbs ||
+      itensRecebidos[0].wbs_element ||
+      null;
   }
 
   const dados = {
@@ -407,24 +426,56 @@ const criarTransferencia = async (solicitante, itens, anexos) => {
     filial_origem_id: solicitante.filial_origem || solicitante.filial_id,
   };
 
-  const itensDB = itens.map((i) => ({
-    estoque_id: limparIdEstoque(i.estoque_id || i.id),
-    desenho_sap_manual: i.desenho_sap || i.desenhoSAP || null,
-    part_number_manual: i.numPecaFabricante || i.pn || i.part_number_manual,
-    fabricante: i.fabricante || null, 
-    descricao_manual: limitarTexto(i.materialDescription || i.desc || i.descricao_manual),
-    quantidade_solicitada: Math.max(1, Number(i.qtd || i.qtdTransferencia || 1)),
-    unidade_medida_manual: i.unidade_medida || i.unidadeMedida || 'Unid',
-    fornecedor: i.fornecedor || null,
-    referencia: i.referencia || null,
-    wbs_element: i.wbs || i.wbs_element || null,
-    alocacao: i.alocacao || null,
-    nf_entrada: i.nf_entrada || i.nfEntrada || i.nf || null,
-    valor_unitario_manual: limparValor(i.valor_unitario || i.poNetPrice || i.val),
-    centro: i.centro || null,
-    deposito: i.deposito || null,
-    documento_compras: i.documento_compras || i.docCompras || null,
-  }));
+  // Busca em lote os registros de estoque vinculados aos itens da transferência.
+  // Assim, mesmo que o frontend envie o preço vazio, recuperamos o valor original.
+  const idsEstoque = [...new Set(
+    itensRecebidos
+      .map((item) => limparIdEstoque(item.estoque_id || item.id))
+      .filter(Boolean)
+  )];
+
+  const registrosEstoque = idsEstoque.length > 0
+    ? await db.listarPorIds('estoque', 'id', idsEstoque)
+    : [];
+
+  const estoquePorId = new Map(
+    registrosEstoque.map((registro) => [String(registro.id), registro])
+  );
+
+  const itensDB = itensRecebidos.map((i) => {
+    const estoqueId = limparIdEstoque(i.estoque_id || i.id);
+    const estoqueFisico = estoqueId ? (estoquePorId.get(String(estoqueId)) || {}) : {};
+
+    return {
+      estoque_id: estoqueId,
+      desenho_sap_manual:
+        i.desenho_sap || i.desenhoSAP || i.desenho_sap_manual || estoqueFisico.desenho_sap || null,
+      part_number_manual:
+        i.numPecaFabricante || i.pn || i.part_number_manual || i.part_number || estoqueFisico.part_number || null,
+      fabricante: i.fabricante || estoqueFisico.fabricante || null,
+      descricao_manual: limitarTexto(
+        i.materialDescription || i.desc || i.descricao_manual || i.descricao || estoqueFisico.descricao || 'Sem descrição'
+      ),
+      quantidade_solicitada: Math.max(1, Number(i.qtd || i.qtdTransferencia || i.quantidade_solicitada || 1)),
+      unidade_medida_manual:
+        i.unidade_medida || i.unidadeMedida || i.unidade_medida_manual || estoqueFisico.unidade_medida || 'Unid',
+      fornecedor: i.fornecedor || estoqueFisico.fornecedor || null,
+      referencia: i.referencia || estoqueFisico.referencia || null,
+      wbs_element: i.wbs || i.wbs_element || estoqueFisico.wbs || null,
+      alocacao: i.alocacao || estoqueFisico.alocacao || null,
+      nf_entrada: i.nf_entrada || i.nfEntrada || i.nf || estoqueFisico.nf_entrada || null,
+      valor_unitario_manual: obterPrecoInformado(
+        i.valor_unitario_manual,
+        i.valor_unitario,
+        i.poNetPrice,
+        i.val,
+        estoqueFisico.valor_unitario
+      ),
+      centro: i.centro || estoqueFisico.centro || null,
+      deposito: i.deposito || estoqueFisico.deposito || null,
+      documento_compras: i.documento_compras || i.docCompras || estoqueFisico.documento_compras || null,
+    };
+  });
 
   return salvarNoBanco(dados, itensDB, anexos);
 };
@@ -1279,7 +1330,7 @@ const atualizarItensDaSolicitacao = async (solicitacaoId, itens) => {
     descricao_manual: limitarTexto(i.descricao || i.vendorDescription || i.materialDescription || i.descricao_manual || 'Sem descrição'),
     wbs_element: i.wbs_element || i.wbsElement || i.wbs || null, nome_projeto: i.nome_projeto || i.nomeProjeto || null,
     emissao_nf: i.emissao_nf || i.emissaoNF || null, receb_nf: i.receb_nf || i.recebNF || null,
-    documento_compras: i.documento_compras || i.docCompras || null, valor_unitario_manual: limparValor(i.valor_unitario || i.poNetPrice || i.valor_unitario_manual),
+    documento_compras: i.documento_compras || i.docCompras || null, valor_unitario_manual: obterPrecoInformado(i.valor_unitario_manual, i.valor_unitario, i.poNetPrice, i.val),
     centro: i.centro || null, deposito: i.deposito || null, alocacao: i.alocacao || null,
   }));
 
