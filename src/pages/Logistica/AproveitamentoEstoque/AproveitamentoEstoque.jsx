@@ -74,6 +74,7 @@ const converterNumero = (valor) => {
   return Number.isFinite(numero) ? numero : null;
 };
 
+
 const obterPrecoConsolidado = (...valores) => {
   const candidatos = valores
     .filter((valor) => {
@@ -351,6 +352,7 @@ export default function AproveitamentoEstoque() {
 
         itens.push({
           ...item,
+          solicitacao_id: idReal,
           solicitacao_ps: sol.ps || '-',
           solicitante: sol.solicitante || 'Não informado',
           solicitacao_pl: sol.pl || '-',
@@ -417,6 +419,10 @@ export default function AproveitamentoEstoque() {
 
     try {
       const workbook = new ExcelJS.Workbook();
+
+      // =============================================================
+      // ABA 1: DETALHAMENTO DOS MATERIAIS
+      // =============================================================
       const worksheet = workbook.addWorksheet('Aproveitamento de Estoque');
 
       worksheet.columns = [
@@ -441,28 +447,32 @@ export default function AproveitamentoEstoque() {
         { header: 'Nº PS', key: 'ps', width: 24 }
       ];
 
-      worksheet.getRow(1).eachCell((cell) => {
-        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF2563EB' } };
-        cell.font = { color: { argb: 'FFFFFFFF' }, bold: true };
-        cell.alignment = { vertical: 'middle', horizontal: 'center' };
-        cell.border = {
-          top: { style: 'thin' }, left: { style: 'thin' },
-          bottom: { style: 'thin' }, right: { style: 'thin' }
-        };
-      });
-      worksheet.getRow(1).height = 25;
+      const configurarCabecalho = (sheet) => {
+        sheet.getRow(1).eachCell((cell) => {
+          cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF2563EB' } };
+          cell.font = { color: { argb: 'FFFFFFFF' }, bold: true };
+          cell.alignment = { vertical: 'middle', horizontal: 'center' };
+          cell.border = {
+            top: { style: 'thin' }, left: { style: 'thin' },
+            bottom: { style: 'thin' }, right: { style: 'thin' }
+          };
+        });
+        sheet.getRow(1).height = 25;
+        sheet.views = [{ state: 'frozen', ySplit: 1 }];
+      };
 
       itensConsolidados.forEach((item) => {
         const wbsFinal = item.wbs_destino && item.wbs_destino !== '-'
           ? item.wbs_destino
           : (item.wbs_element || '-');
 
+        const quantidade = converterNumero(item.quantidade_solicitada);
         const linha = worksheet.addRow({
           sap: item.desenho_sap_manual || '-',
           ref: item.referencia || '-',
           desc: item.descricao_manual || '-',
           pn: item.part_number_manual || '-',
-          qtd: item.quantidade_solicitada || 1,
+          qtd: quantidade !== null && quantidade > 0 ? quantidade : 1,
           unid: item.unidade_medida_manual || 'Unid',
           nf: item.nf_entrada || '-',
           fornecedor: item.fornecedor || '-',
@@ -482,13 +492,131 @@ export default function AproveitamentoEstoque() {
         linha.getCell('preco').numFmt = '"R$" #,##0.00';
       });
 
+      configurarCabecalho(worksheet);
+      worksheet.autoFilter = {
+        from: 'A1',
+        to: `${worksheet.getColumn(19).letter}1`
+      };
+
+      // =============================================================
+      // ABA 2: VALOR TOTAL DE CADA SAÍDA (AGRUPADO POR PS)
+      // =============================================================
+      const resumoWorksheet = workbook.addWorksheet('Total por Saída');
+
+      resumoWorksheet.columns = [
+        { header: 'Nº PS', key: 'ps', width: 24 },
+        { header: 'SOLICITANTE', key: 'solicitante', width: 30 },
+        { header: 'FILIAL DE ORIGEM', key: 'filial', width: 20 },
+        { header: 'WBS DE ORIGEM', key: 'wbs_origem', width: 25 },
+        { header: 'WBS DE DESTINO', key: 'wbs_destino', width: 25 },
+        { header: 'DATA DA SOLICITAÇÃO', key: 'data', width: 22 },
+        { header: 'QUANTIDADE DE ITENS', key: 'quantidade_itens', width: 20 },
+        { header: 'ITENS SEM PREÇO', key: 'itens_sem_preco', width: 18 },
+        { header: 'VALOR TOTAL DA SAÍDA', key: 'total', width: 24 },
+        { header: 'OBSERVAÇÃO', key: 'observacao', width: 48 }
+      ];
+
+      const saidasPorChave = new Map();
+
+      itensConsolidados.forEach((item, indice) => {
+        const numeroPS = String(item.solicitacao_ps || '').trim();
+        // Se não houver PS, usa o ID interno para não misturar saídas diferentes.
+        const chave = numeroPS && numeroPS !== '-'
+          ? `PS:${numeroPS}`
+          : `ID:${item.solicitacao_id || indice}`;
+
+        if (!saidasPorChave.has(chave)) {
+          saidasPorChave.set(chave, {
+            ps: numeroPS && numeroPS !== '-' ? numeroPS : 'PS não informada',
+            solicitante: item.solicitante || 'Não informado',
+            filial: item.filial_origem || '-',
+            wbs_origem: item.wbs_origem || '-',
+            wbs_destino: item.wbs_destino || '-',
+            data: item.data_criacao_ps || null,
+            quantidade_itens: 0,
+            itens_sem_preco: 0,
+            total: 0
+          });
+        }
+
+        const saida = saidasPorChave.get(chave);
+        saida.quantidade_itens += 1;
+
+        const quantidadeInformada = converterNumero(item.quantidade_solicitada);
+        const quantidade = quantidadeInformada !== null && quantidadeInformada > 0
+          ? quantidadeInformada
+          : 1;
+        const preco = converterNumero(item.valor_unitario_manual);
+
+        if (preco === null) {
+          saida.itens_sem_preco += 1;
+        } else {
+          saida.total += quantidade * preco;
+        }
+      });
+
+      let totalGeral = 0;
+      let totalItens = 0;
+      let totalItensSemPreco = 0;
+
+      saidasPorChave.forEach((saida) => {
+        const data = saida.data ? new Date(saida.data) : null;
+        const dataFormatada = data && !Number.isNaN(data.getTime())
+          ? data.toLocaleString('pt-BR')
+          : '-';
+
+        resumoWorksheet.addRow({
+          ps: saida.ps,
+          solicitante: saida.solicitante,
+          filial: saida.filial,
+          wbs_origem: saida.wbs_origem,
+          wbs_destino: saida.wbs_destino,
+          data: dataFormatada,
+          quantidade_itens: saida.quantidade_itens,
+          itens_sem_preco: saida.itens_sem_preco,
+          total: saida.total,
+          observacao: saida.itens_sem_preco > 0
+            ? 'Total parcial: existem itens sem preço unitário informado.'
+            : 'Total calculado com todos os itens.'
+        });
+
+        totalGeral += saida.total;
+        totalItens += saida.quantidade_itens;
+        totalItensSemPreco += saida.itens_sem_preco;
+      });
+
+      const linhaTotal = resumoWorksheet.addRow({
+        ps: 'TOTAL GERAL',
+        quantidade_itens: totalItens,
+        itens_sem_preco: totalItensSemPreco,
+        total: totalGeral,
+        observacao: totalItensSemPreco > 0
+          ? 'O total geral é parcial porque existem itens sem preço.'
+          : 'Total de todas as saídas selecionadas.'
+      });
+      linhaTotal.font = { bold: true };
+      linhaTotal.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFEFF6FF' } };
+
+      configurarCabecalho(resumoWorksheet);
+      resumoWorksheet.autoFilter = {
+        from: 'A1',
+        to: `${resumoWorksheet.getColumn(10).letter}1`
+      };
+
+      resumoWorksheet.eachRow((linha, numeroLinha) => {
+        if (numeroLinha > 1) {
+          linha.getCell(9).numFmt = '"R$" #,##0.00';
+          linha.alignment = { vertical: 'middle' };
+        }
+      });
+
       const buffer = await workbook.xlsx.writeBuffer();
       const blob = new Blob([buffer], {
         type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
       });
       saveAs(blob, `Aproveitamento_Estoque_${new Date().toISOString().slice(0, 10)}.xlsx`);
 
-      showAlert('Sucesso!', 'Excel de Aproveitamento de Estoque gerado com os dados selecionados.', 'success');
+      showAlert('Sucesso!', 'Excel gerado com os materiais detalhados e o total de cada saída na segunda aba.', 'success');
       limparSelecao();
     } catch (error) {
       console.error('Erro ao gerar Excel do Aproveitamento de Estoque:', error);
