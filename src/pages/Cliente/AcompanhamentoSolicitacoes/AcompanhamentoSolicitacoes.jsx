@@ -131,6 +131,22 @@ const obterValorSeguroTexto = (valItem, valEstoque) => {
   return '-';
 };
 
+// Retorna true somente quando a solicitação realmente possui uma ação de aprovação disponível.
+// Crossdocking permanece fora do filtro enquanto a NF ainda não consta no estoque.
+const estaProntaParaAprovacao = (solicitacao, estoqueDisponivel = []) => {
+  if (solicitacao.status !== 'Pendente') return false;
+  if (solicitacao.statusExibicao === 'Reintegrado') return false;
+  if (solicitacao.statusExibicao === 'Cancelado' && solicitacao.tipo !== 'Cancelado') return false;
+
+  if (solicitacao.tipo !== 'Crossdocking' || !solicitacao.nfCrossdocking) return true;
+
+  const nfProcurada = String(solicitacao.nfCrossdocking).trim();
+  return estoqueDisponivel.some((itemEstoque) => (
+    String(itemEstoque.nf_entrada || '').trim() === nfProcurada
+    && String(itemEstoque.nf_entrada || '').trim() !== ''
+  ));
+};
+
 export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
   const { estoqueAtual, carregandoInicial, filiaisGlobais } = useContext(AuthContext);
   const { showAlert, showConfirm, showLoading, closeAlert } = useAlert();
@@ -160,6 +176,7 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
   const [carregando, setCarregando] = useState(true);
   const [carregandoDetalhes, setCarregandoDetalhes] = useState(null); 
   const [filtroStatus, setFiltroStatus] = useState("Todos");
+  const [somentePrecisamAprovar, setSomentePrecisamAprovar] = useState(false);
   const [linhaExpandida, setLinhaExpandida] = useState(null);
   const [anexosNovos, setAnexosNovos] = useState([]);
   
@@ -409,7 +426,7 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
     return () => socket.disconnect();
   }, [estoqueAtual, perfil, showAlert]);
 
-  useEffect(() => { setPaginaAtual(1); }, [filtroAtivo, filtroStatus, termoPesquisaFiltro, filtrosAvancados, ordenacao]);
+  useEffect(() => { setPaginaAtual(1); }, [filtroAtivo, filtroStatus, somentePrecisamAprovar, termoPesquisaFiltro, filtrosAvancados, ordenacao]);
 
   const getItensEnriquecidos = (linha) => {
     if (!linha.itensRaw) return [];
@@ -444,6 +461,10 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
     return tagsArray.includes(String(valorItem));
   };
 
+  const quantidadePrecisamAprovar = useMemo(() => (
+    dadosTabela.filter((item) => estaProntaParaAprovacao(item, estoque)).length
+  ), [dadosTabela, estoque]);
+
   const handleLimparFiltros = () => {
     setFiltrosAvancados({ tipo: '', id: '', solicitante: '', wbs: '', sap: '', nf: '', pl: '', filial: '', destino: '', statusExibicao: '' });
   };
@@ -451,6 +472,7 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
   const dadosFiltrados = useMemo(() => {
     return dadosTabela.filter((item) => {
       if (estoqueAtual && estoqueAtual !== 'TODOS' && item.filial !== estoqueAtual) return false;
+      if (somentePrecisamAprovar && !estaProntaParaAprovacao(item, estoque)) return false;
 
       if (filtroStatus !== 'Todos') {
         if (filtroStatus === 'Pendente' && item.status !== 'Pendente') return false;
@@ -494,7 +516,7 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
       }
       return true;
     });
-  }, [dadosTabela, estoqueAtual, filtroStatus, filtroAtivo, filtrosAvancados, termoPesquisaFiltro]);
+  }, [dadosTabela, estoqueAtual, estoque, filtroStatus, somentePrecisamAprovar, filtroAtivo, filtrosAvancados, termoPesquisaFiltro]);
 
   const dadosOrdenados = useMemo(() => {
     const { coluna, direcao } = ordenacao;
@@ -816,6 +838,23 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
         
         <div className="tabela-controlos-topo">
           <div className="filtros-botoes">
+            {perfil === 'logistica' && !isOperador && (
+              <button
+                type="button"
+                className={`btn-aba btn-aba-aprovacao ${somentePrecisamAprovar ? 'ativo' : ''}`}
+                onClick={() => {
+                  const ativarFiltro = !somentePrecisamAprovar;
+                  setSomentePrecisamAprovar(ativarFiltro);
+                  if (ativarFiltro) setFiltroStatus('Todos');
+                }}
+                aria-pressed={somentePrecisamAprovar}
+                title="Mostrar somente solicitações com aprovação disponível"
+              >
+                <AlertCircle size={15} />
+                Precisam aprovar
+                <span className="contador-filtro-aprovacao">{quantidadePrecisamAprovar}</span>
+              </button>
+            )}
             {listaFiltros.map((filtro) => (
               <button key={filtro} className={`btn-aba ${filtroAtivo === filtro ? "ativo" : ""}`} onClick={() => setFiltroAtivo(filtro)}>{filtro}</button>
             ))}

@@ -47,7 +47,58 @@
 
 .filtros-botoes {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
+}
+
+/* Filtro rápido para solicitações com aprovação disponível */
+.btn-aba-aprovacao {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  border-color: #fed7aa;
+  background-color: #fff7ed;
+  color: #c2410c;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.btn-aba-aprovacao:hover {
+  background-color: #ffedd5;
+  border-color: #fdba74;
+}
+
+.btn-aba-aprovacao.ativo {
+  background-color: #ea580c;
+  border-color: #ea580c;
+  color: #ffffff;
+}
+
+.btn-aba-aprovacao.ativo:hover {
+  background-color: #c2410c;
+  border-color: #c2410c;
+}
+
+.contador-filtro-aprovacao {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background-color: #ffedd5;
+  color: #c2410c;
+  font-size: 0.75rem;
+  font-weight: 700;
+  line-height: 1;
+  box-sizing: border-box;
+}
+
+.btn-aba-aprovacao.ativo .contador-filtro-aprovacao {
+  background-color: #ffffff;
+  color: #c2410c;
 }
 
 .btn-aba {
