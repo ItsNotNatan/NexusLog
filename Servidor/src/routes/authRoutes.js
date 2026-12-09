@@ -1,54 +1,105 @@
+
 const express = require('express');
 const router = express.Router();
 const jwt = require('jsonwebtoken');
-const db = require('../db');
-const { pb } = require('../config/pocketbase'); // Usa a instância do PB
 
+const PB = require('pocketbase/cjs');
+const PocketBase = PB.default || PB;
+
+const { PB_URL } = require('../config/pocketbase');
+
+// Cria uma instância independente para cada operação de autenticação.
+// Ela nunca altera o token administrativo utilizado pelo restante do backend.
+function criarClienteAutenticacao() {
+  const cliente = new PocketBase(PB_URL);
+  cliente.autoCancellation(false);
+  return cliente;
+}
+
+// LOGIN
 router.post('/login', async (req, res) => {
   const { email, senha } = req.body;
+
   try {
-    // ✨ O PocketBase faz a validação da senha automaticamente!
-    const authData = await pb.collection('usuarios').authWithPassword(email, senha);
+    const pbUsuario = criarClienteAutenticacao();
+
+    const authData = await pbUsuario
+      .collection('usuarios')
+      .authWithPassword(email, senha);
+
     const usuario = authData.record;
 
     const token = jwt.sign(
-      { id: usuario.id, email: usuario.email, cargo: usuario.cargo },
+      {
+        id: usuario.id,
+        email: usuario.email,
+        cargo: usuario.cargo
+      },
       process.env.JWT_SECRET,
       { expiresIn: '8h' }
     );
 
-    res.status(200).json({
-      sucesso: true, token,
+    return res.status(200).json({
+      sucesso: true,
+      token,
       usuario: {
-        id: usuario.id, nome: usuario.nome_completo, email: usuario.email,
-        cargo: usuario.cargo, filial: usuario.filial_padrao_id,
-        filiais_acesso: usuario.filiais_acesso || [],
-      },
+        id: usuario.id,
+        nome: usuario.nome_completo,
+        email: usuario.email,
+        cargo: usuario.cargo,
+        filial: usuario.filial_padrao_id,
+        filiais_acesso: usuario.filiais_acesso || []
+      }
     });
+
   } catch (error) {
-    res.status(401).json({ sucesso: false, erro: 'E-mail ou senha incorretos.' });
+    console.error('[Erro no login]:', error.message);
+
+    return res.status(401).json({
+      sucesso: false,
+      erro: 'E-mail ou senha incorretos.'
+    });
   }
 });
 
+// RECUPERAR SENHA
 router.post('/recuperar-senha', async (req, res) => {
   try {
-    // ✨ O PocketBase envia o e-mail sozinho!
-    await pb.collection('usuarios').requestPasswordReset(req.body.email);
-    res.status(200).json({ sucesso: true });
+    const pbUsuario = criarClienteAutenticacao();
+
+    await pbUsuario
+      .collection('usuarios')
+      .requestPasswordReset(req.body.email);
+
+    return res.status(200).json({ sucesso: true });
+
   } catch (error) {
-    res.status(200).json({ sucesso: true }); // Retorna sucesso para evitar rastreio
+    return res.status(200).json({ sucesso: true });
   }
 });
 
+// REDEFINIR SENHA
 router.post('/redefinir-senha', async (req, res) => {
   try {
-    // ✨ O PocketBase valida o token dele e atualiza a senha sozinho!
-    await pb.collection('usuarios').confirmPasswordReset(
-      req.body.token, req.body.novaSenha, req.body.novaSenha
-    );
-    res.status(200).json({ sucesso: true });
+    const pbUsuario = criarClienteAutenticacao();
+
+    await pbUsuario
+      .collection('usuarios')
+      .confirmPasswordReset(
+        req.body.token,
+        req.body.novaSenha,
+        req.body.novaSenha
+      );
+
+    return res.status(200).json({ sucesso: true });
+
   } catch (error) {
-    res.status(400).json({ sucesso: false, erro: 'Link expirado ou senha inválida.' });
+    console.error('[Erro ao redefinir senha]:', error.message);
+
+    return res.status(400).json({
+      sucesso: false,
+      erro: 'Link expirado ou senha inválida.'
+    });
   }
 });
 
