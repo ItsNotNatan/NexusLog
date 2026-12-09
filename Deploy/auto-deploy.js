@@ -1,7 +1,7 @@
 /* =====================================================================
    NEXUSLOG - AUTO-DEPLOY (vigia)
    - pb_data fica FORA do repositorio (nao e' apagado pelo git reset)
-   - Backups automaticos + restauracao de backup + tecla de PAUSE
+   - Backups ZIP nativos do PocketBase + restauracao + tecla de PAUSE
    - Sobe PocketBase + Servidor (que serve a API e o front)
    - Vigia o GitHub; commit novo -> fetch+reset -> rebuild do que mudou
 
@@ -23,6 +23,8 @@ const { spawn, spawnSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
+const { Readable } = require('stream');
+const { pipeline } = require('stream/promises');
 
 // __dirname = pasta do bootstrap (onde estao o .bat e este arquivo)
 const BOOT = __dirname;
@@ -44,7 +46,7 @@ const PORT_FRONT = 8083;
 const PORTS = [PORT_API, PORT_FRONT, PB_PORT];
 const POLL_MS = 30000;
 const BACKUP_MS = 6 * 60 * 60 * 1000; // backup automatico a cada 6 horas
-const BACKUP_KEEP = 12;               // mantem os 12 backups mais recentes
+const BACKUP_KEEP = 12;               // mantem os 12 backups mais recentes (ZIPs e backups antigos)
 
 // ----------------- logging -----------------
 const ts = () => new Date().toLocaleTimeString('pt-BR');
@@ -156,7 +158,16 @@ function bancoTemDados(dir) { return fs.existsSync(path.join(dir || PB_DATA, 'da
 function listarBackups() {
   if (!fs.existsSync(BACKUPS)) return [];
   return fs.readdirSync(BACKUPS)
-    .filter((n) => /^pb_backup_/i.test(n) && fs.statSync(path.join(BACKUPS, n)).isDirectory())
+    .filter((nome) => {
+      if (!/^pb_backup_/i.test(nome)) return false;
+      const caminho = path.join(BACKUPS, nome);
+      try {
+        const stat = fs.statSync(caminho);
+        return stat.isDirectory() || (stat.isFile() && nome.toLowerCase().endsWith('.zip'));
+      } catch (e) {
+        return false;
+      }
+    })
     .sort(); // nomes com timestamp -> ordem cronologica
 }
 function copiarPasta(src, dst) {
@@ -168,32 +179,216 @@ function copiarPasta(src, dst) {
   }
 }
 function rotacionarBackups() {
-  const dirs = listarBackups();
-  while (dirs.length > BACKUP_KEEP) {
-    const velho = dirs.shift();
-    try { fs.rmSync(path.join(BACKUPS, velho), { recursive: true, force: true }); } catch (e) {}
+  const backups = listarBackups();
+  while (backups.length > BACKUP_KEEP) {
+    const antigo = backups.shift();
+    try { fs.rmSync(path.join(BACKUPS, antigo), { recursive: true, force: true }); }
+    catch (e) { warn(`Nao foi possivel remover o backup antigo ${antigo}: ${e.message}`); }
   }
 }
-// Backup "a quente" (copia os arquivos do banco). Banco pequeno; o SQLite recupera pelo WAL.
-function fazerBackup(motivo) {
-  try {
-    if (!bancoTemDados(PB_DATA)) return;
-    fs.mkdirSync(BACKUPS, { recursive: true });
-    const nome = `pb_backup_${stamp()}`;
-    copiarPasta(PB_DATA, path.join(BACKUPS, nome));
-    rotacionarBackups();
-    ok(`Backup salvo em Backups\\${nome}${motivo ? '  (' + motivo + ')' : ''}`);
-  } catch (e) { warn('Falha ao fazer backup: ' + e.message); }
+
+const aguardar = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+let backupEmAndamento = null;
+
+function pocketBaseUrl() {
+  const env = readEnv();
+  return (env.PB_URL || `http://127.0.0.1:${PB_PORT}`).replace(/\/+$/, '');
 }
-function restaurarPara(srcDir) {
+
+async function chamarPocketBase(endpoint, token, options = {}) {
+  const headers = { ...(options.headers || {}) };
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  const resposta = await fetch(`${pocketBaseUrl()}${endpoint}`, { ...options, headers });
+  if (!resposta.ok) {
+    const texto = await resposta.text().catch(() => '');
+    let detalhe = texto;
+    try {
+      const json = JSON.parse(texto);
+      detalhe = json.message || json.error || texto;
+    } catch (e) {}
+    throw new Error(`PocketBase respondeu ${resposta.status}${detalhe ? `: ${detalhe}` : ''}`);
+  }
+  return resposta;
+}
+
+async function autenticarSuperusuario() {
+  const env = readEnv();
+  const email = env.PB_ADMIN_EMAIL || 'admin@nexuslog.local';
+  const senha = env.PB_ADMIN_PASSWORD || 'ChangeMe_NexusLog_2026';
+
+  const resposta = await chamarPocketBase('/api/collections/_superusers/auth-with-password', null, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ identity: email, password: senha }),
+  });
+  const dados = await resposta.json();
+  if (!dados.token) throw new Error('O PocketBase nao retornou o token do superusuario.');
+  return dados.token;
+}
+
+function formatarTamanho(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return 'tamanho desconhecido';
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+// Cria o snapshot ZIP pelo mecanismo nativo do PocketBase.
+// O ZIP inclui data.db e os arquivos enviados pelos usuarios, mas nao inclui
+// a pasta interna de backups do proprio PocketBase.
+async function fazerBackup(motivo) {
+  if (backupEmAndamento) {
+    warn('Ja existe um backup em andamento. Aguardando a mesma operacao.');
+    return backupEmAndamento;
+  }
+  if (!bancoTemDados(PB_DATA)) {
+    warn('Backup ignorado: o banco ainda nao possui data.db.');
+    return false;
+  }
+
+  backupEmAndamento = executarBackupZip(motivo);
+  try {
+    return await backupEmAndamento;
+  } finally {
+    backupEmAndamento = null;
+  }
+}
+
+async function executarBackupZip(motivo) {
+  let arquivoTemporario = null;
+  let tokenAdmin = null;
+  let backupCriadoNoPocketBase = false;
+  const nome = `pb_backup_${stamp()}.zip`;
+
+  try {
+    fs.mkdirSync(BACKUPS, { recursive: true });
+    tokenAdmin = await autenticarSuperusuario();
+
+    // O PocketBase executa a copia dentro de uma transacao consistente.
+    await chamarPocketBase('/api/backups', tokenAdmin, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: nome }),
+    });
+    backupCriadoNoPocketBase = true;
+
+    // A API pode responder antes de o ZIP aparecer na listagem. Aguarda a conclusao.
+    let backupDisponivel = false;
+    for (let tentativa = 0; tentativa < 240; tentativa++) {
+      const respostaLista = await chamarPocketBase('/api/backups', tokenAdmin);
+      const lista = await respostaLista.json();
+      if (Array.isArray(lista) && lista.some((item) => item.key === nome)) {
+        backupDisponivel = true;
+        break;
+      }
+      await aguardar(1000);
+    }
+    if (!backupDisponivel) throw new Error('O ZIP nao apareceu na listagem de backups do PocketBase dentro do tempo esperado.');
+
+    const respostaTokenArquivo = await chamarPocketBase('/api/files/token', tokenAdmin, { method: 'POST' });
+    const dadosTokenArquivo = await respostaTokenArquivo.json();
+    if (!dadosTokenArquivo.token) throw new Error('O PocketBase nao gerou o token temporario para baixar o ZIP.');
+
+    const urlDownload = `${pocketBaseUrl()}/api/backups/${encodeURIComponent(nome)}?token=${encodeURIComponent(dadosTokenArquivo.token)}`;
+    const respostaDownload = await fetch(urlDownload, { headers: { Authorization: `Bearer ${tokenAdmin}` } });
+    if (!respostaDownload.ok || !respostaDownload.body) {
+      const detalhe = await respostaDownload.text().catch(() => '');
+      throw new Error(`Falha ao baixar o ZIP do PocketBase (${respostaDownload.status})${detalhe ? `: ${detalhe}` : ''}`);
+    }
+
+    arquivoTemporario = path.join(BACKUPS, `${nome}.tmp`);
+    const arquivoFinal = path.join(BACKUPS, nome);
+    await pipeline(Readable.fromWeb(respostaDownload.body), fs.createWriteStream(arquivoTemporario));
+
+    const stat = fs.statSync(arquivoTemporario);
+    if (stat.size < 4) throw new Error('O arquivo ZIP recebido esta vazio ou incompleto.');
+
+    // Verifica a assinatura PK do formato ZIP antes de considerar o backup valido.
+    const fd = fs.openSync(arquivoTemporario, 'r');
+    const assinatura = Buffer.alloc(2);
+    fs.readSync(fd, assinatura, 0, 2, 0);
+    fs.closeSync(fd);
+    if (assinatura[0] !== 0x50 || assinatura[1] !== 0x4b) {
+      throw new Error('O arquivo baixado nao possui uma assinatura ZIP valida.');
+    }
+
+    fs.renameSync(arquivoTemporario, arquivoFinal);
+    arquivoTemporario = null;
+
+    // O arquivo externo ja esta validado. Remove a copia temporaria interna
+    // para nao ocupar espaco duplicado dentro de pb_data/backups.
+    try {
+      await chamarPocketBase(`/api/backups/${encodeURIComponent(nome)}`, tokenAdmin, { method: 'DELETE' });
+      backupCriadoNoPocketBase = false;
+    } catch (e) {
+      warn(`ZIP salvo externamente, mas nao foi possivel remover a copia interna do PocketBase: ${e.message}`);
+    }
+
+    rotacionarBackups();
+    ok(`Backup ZIP salvo em Backups\\${nome} (${formatarTamanho(stat.size)})${motivo ? `  (${motivo})` : ''}`);
+    return true;
+  } catch (e) {
+    warn('Falha ao fazer backup ZIP: ' + e.message);
+    if (backupCriadoNoPocketBase && tokenAdmin) {
+      try {
+        await chamarPocketBase(`/api/backups/${encodeURIComponent(nome)}`, tokenAdmin, { method: 'DELETE' });
+      } catch (erroLimpeza) {
+        warn(`Tambem nao foi possivel limpar o backup temporario do PocketBase: ${erroLimpeza.message}`);
+      }
+    }
+    return false;
+  } finally {
+    if (arquivoTemporario && fs.existsSync(arquivoTemporario)) {
+      try { fs.rmSync(arquivoTemporario, { force: true }); } catch (e) {}
+    }
+  }
+}
+
+function restaurarPara(origem) {
   fs.mkdirSync(PB_DATA, { recursive: true });
-  for (const nome of fs.readdirSync(srcDir)) {
-    const s = path.join(srcDir, nome), d = path.join(PB_DATA, nome);
+  const statOrigem = fs.statSync(origem);
+
+  if (statOrigem.isFile() && origem.toLowerCase().endsWith('.zip')) {
+    // PocketBase gera um ZIP da propria pasta pb_data. Expand-Archive e nativo
+    // do Windows e evita adicionar uma dependencia externa ao deploy.
+    const escaparPowerShell = (valor) => String(valor).replace(/'/g, "''");
+    const comando = `$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath '${escaparPowerShell(origem)}' -DestinationPath '${escaparPowerShell(PB_DATA)}' -Force`;
+    const resultado = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', comando], {
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    if (resultado.status !== 0) {
+      throw new Error((resultado.stderr || resultado.stdout || 'Falha ao extrair o arquivo ZIP.').trim());
+    }
+
+    // Compatibilidade defensiva caso o ZIP contenha uma pasta pb_data na raiz.
+    if (!bancoTemDados(PB_DATA)) {
+      const pastaAninhada = fs.readdirSync(PB_DATA).find((nome) => {
+        const caminho = path.join(PB_DATA, nome);
+        return fs.existsSync(caminho) && fs.statSync(caminho).isDirectory() && bancoTemDados(caminho);
+      });
+      if (pastaAninhada) {
+        const caminhoAninhado = path.join(PB_DATA, pastaAninhada);
+        copiarPasta(caminhoAninhado, PB_DATA);
+        fs.rmSync(caminhoAninhado, { recursive: true, force: true });
+      }
+    }
+
+    if (!bancoTemDados(PB_DATA)) {
+      throw new Error('O ZIP foi extraido, mas data.db nao foi encontrado na estrutura restaurada.');
+    }
+    return;
+  }
+
+  // Compatibilidade com os backups antigos, que eram pastas sem compactacao.
+  for (const nome of fs.readdirSync(origem)) {
+    const s = path.join(origem, nome), d = path.join(PB_DATA, nome);
     if (fs.statSync(s).isDirectory()) { fs.rmSync(d, { recursive: true, force: true }); copiarPasta(s, d); }
     else fs.copyFileSync(s, d);
   }
 }
-// Se o banco estiver vazio, oferece restaurar um backup antes de comecar do zero.
+
+// Se o banco estiver vazio, oferece restaurar um backup antigo (pasta) ou ZIP.
 function restaurarSeNecessario(done) {
   if (bancoTemDados(PB_DATA)) return done(); // ja tem dados -> nao mexe e nao pergunta
 
@@ -213,9 +408,14 @@ function restaurarSeNecessario(done) {
     rl.close();
     const escolha = parseInt((resp || '0').trim(), 10);
     if (escolha >= 1 && escolha <= opcoes.length) {
+      const escolhido = path.join(BACKUPS, opcoes[escolha - 1]);
       log(`Restaurando ${opcoes[escolha - 1]}...`);
-      try { restaurarPara(path.join(BACKUPS, opcoes[escolha - 1])); ok('Backup restaurado.'); }
-      catch (e) { err('Falha ao restaurar: ' + e.message); }
+      try {
+        restaurarPara(escolhido);
+        ok('Backup restaurado.');
+      } catch (e) {
+        err('Falha ao restaurar: ' + e.message);
+      }
     } else {
       log('Comecando com um banco novo.');
     }
@@ -310,10 +510,13 @@ function mostrarControles() {
   console.log('\x1b[1m\x1b[33m  >>> [R]=reiniciar  [U]=atualizar  [P]=pausar/retomar  [B]=backup agora  [Q]=parar e sair  [H]=ajuda <<<\x1b[0m');
   console.log('\x1b[90m      (use Q para parar - no Windows o Ctrl+C nem sempre encerra os processos)\x1b[0m');
 }
-function pararTudo() {
+let encerrando = false;
+async function pararTudo() {
+  if (encerrando) return;
+  encerrando = true;
   console.log('');
   log('Fazendo backup final e parando tudo...');
-  fazerBackup('ao sair');
+  await fazerBackup('ao sair');
   stopProc('servidor'); stopProc('pocketbase');
   killExisting();
   ok('Tudo encerrado. Ate logo!');
@@ -329,18 +532,31 @@ function reiniciar() {
 
 // ----------------- PAUSE -----------------
 let pausado = false;
-function pausarOuRetomar() {
+let pausaEmAndamento = false;
+async function pausarOuRetomar() {
+  if (pausaEmAndamento) return;
+  pausaEmAndamento = true;
+
   if (!pausado) {
     log('PAUSANDO o NexusLog (PocketBase + Servidor)...');
-    fazerBackup('antes de pausar');
+    await fazerBackup('antes de pausar');
     stopProc('servidor'); stopProc('pocketbase');
     killExisting();
     pausado = true;
     console.log('\x1b[1m\x1b[33m  >>> SISTEMA PAUSADO - aperte [P] para retomar  |  [Q] para sair <<<\x1b[0m');
+    pausaEmAndamento = false;
   } else {
     log('Retomando o NexusLog...');
     startPocketBase();
-    waitForPB(() => { startServidor(); setTimeout(() => { pausado = false; ok('Sistema retomado.'); mostrarControles(); }, 1500); });
+    waitForPB(() => {
+      startServidor();
+      setTimeout(() => {
+        pausado = false;
+        pausaEmAndamento = false;
+        ok('Sistema retomado.');
+        mostrarControles();
+      }, 1500);
+    });
   }
 }
 
@@ -363,7 +579,7 @@ function setupControls() {
 
 // ----------------- ciclo de atualizacao -----------------
 let atualizando = false;
-function verificarAtualizacao() {
+async function verificarAtualizacao() {
   if (atualizando || pausado) return;
   const local = gitOut(['rev-parse', 'HEAD']);
   const remoto = (gitOut(['ls-remote', 'origin', 'HEAD']).split(/\s+/)[0]) || '';
@@ -372,7 +588,7 @@ function verificarAtualizacao() {
   atualizando = true;
   hr();
   log(`\x1b[1mNovo commit detectado!\x1b[0m  ${local.slice(0, 7)} -> ${remoto.slice(0, 7)}`);
-  fazerBackup('antes de atualizar');
+  await fazerBackup('antes de atualizar');
   log('Baixando alteracoes (git fetch + reset --hard)...');
   shShell('git', ['fetch', 'origin'], ROOT);
   if (!shShell('git', ['reset', '--hard', 'origin/main'], ROOT)) { err('git reset falhou'); atualizando = false; return; }
@@ -451,5 +667,5 @@ function main() {
   });
 }
 
-process.on('SIGINT', () => pararTudo());
+process.on('SIGINT', () => { void pararTudo(); });
 main();
