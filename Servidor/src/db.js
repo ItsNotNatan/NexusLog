@@ -73,28 +73,69 @@ async function porId(colecao, id, opcoes = {}) {
 }
 
 // Equivalente ao "WHERE campo IN (...)" do SQL, que o PocketBase nao tem.
-// Os ids sao quebrados em blocos para o filtro nao virar uma string gigante.
+// O PocketBase 0.36.7 limita cada filtro a 3500 caracteres. Como filtros
+// grandes retornam HTTP 400, montamos lotes dinamicos com margem de seguranca.
 async function listarPorIds(colecao, campo, ids, opcoes = {}) {
   const unicos = [...new Set((ids || []).filter(Boolean).map(String))];
   if (unicos.length === 0) return [];
 
-  // Um bloco de 100 IDs reduz pela metade as viagens ao PocketBase
-  // em relação ao lote antigo de 50, sem disparar várias consultas simultâneas.
-  // A execução sequencial mantém a carga previsível no banco local.
-  const TAMANHO_BLOCO = 100;
+  const LIMITE_FILTRO = 2500; // margem abaixo do limite de 3500 do PocketBase
+  const LIMITE_EXPRESSOES = 100; // PocketBase permite ate 200 expressoes
   const encontrados = [];
 
-  for (let i = 0; i < unicos.length; i += TAMANHO_BLOCO) {
-    const bloco = unicos.slice(i, i + TAMANHO_BLOCO);
+  const montarFiltro = (valores) => {
     const parametros = {};
-    const expressao = bloco
+    const expressao = valores
       .map((valor, indice) => {
         parametros[`v${indice}`] = valor;
         return `${campo} = {:v${indice}}`;
       })
       .join(' || ');
 
-    const parte = await listar(colecao, { ...opcoes, filter: f(expressao, parametros) });
+    return f(expressao, parametros);
+  };
+
+  // Divide pelo tamanho real do filtro ja interpolado/escapado, nao apenas
+  // por uma quantidade fixa de IDs. Assim, nenhum lote ultrapassa o limite.
+  const blocos = [];
+  let blocoAtual = [];
+
+  for (const valor of unicos) {
+    const tentativa = [...blocoAtual, valor];
+    const filtroTentativa = montarFiltro(tentativa);
+
+    if (
+      blocoAtual.length > 0 &&
+      (tentativa.length > LIMITE_EXPRESSOES || filtroTentativa.length > LIMITE_FILTRO)
+    ) {
+      blocos.push(blocoAtual);
+      blocoAtual = [valor];
+
+      const filtroUnico = montarFiltro(blocoAtual);
+      if (filtroUnico.length > LIMITE_FILTRO) {
+        throw new Error(
+          `Filtro de ${colecao}.${campo} excede o limite seguro mesmo com um unico ID (${filtroUnico.length} caracteres).`
+        );
+      }
+    } else {
+      blocoAtual = tentativa;
+    }
+  }
+
+  if (blocoAtual.length > 0) blocos.push(blocoAtual);
+
+  // Mantem os lotes sequenciais para nao abrir dezenas de consultas simultaneas
+  // no PocketBase durante o carregamento do Acompanhamento de Solicitacoes.
+  for (const bloco of blocos) {
+    const filtro = montarFiltro(bloco);
+
+    if (filtro.length > LIMITE_FILTRO) {
+      throw new Error(
+        `Filtro de ${colecao}.${campo} excedeu o limite seguro (${filtro.length} caracteres).`
+      );
+    }
+
+    const parte = await listar(colecao, { ...opcoes, filter: filtro });
     encontrados.push(...parte);
   }
 
