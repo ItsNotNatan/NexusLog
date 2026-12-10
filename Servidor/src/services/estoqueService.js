@@ -61,8 +61,29 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
     })
     .join(' || ');
 
+  // Reservas de outra filial nunca podem consumir o saldo dos registros
+  // recebidos nesta chamada. Filtrar por filial evita varrer solicitações
+  // pendentes de todas as unidades quando a tela consulta uma filial só.
+  const filiaisDosEstoques = [...new Set(
+    (estoques || []).map((item) => String(item.filial_id || '').trim()).filter(Boolean)
+  )];
+  const existeEstoqueSemFilial = (estoques || []).some(
+    (item) => !String(item.filial_id || '').trim()
+  );
+
+  let expressaoFiliais = '';
+  if (filiaisDosEstoques.length > 0 && !existeEstoqueSemFilial) {
+    expressaoFiliais = filiaisDosEstoques
+      .map((filial, indice) => {
+        parametrosTipos[`filial${indice}`] = filial;
+        return `filial_origem_id = {:filial${indice}}`;
+      })
+      .join(' || ');
+  }
+
+  const condicaoFiliais = expressaoFiliais ? ` && (${expressaoFiliais})` : '';
   const pendentes = await db.listar('solicitacoes', {
-    filter: db.f(`status = {:status} && (${expressaoTipos})`, parametrosTipos),
+    filter: db.f(`status = {:status} && (${expressaoTipos})${condicaoFiliais}`, parametrosTipos),
     fields: 'id,tipo,filial_origem_id,documento_compras,observacoes,created_at',
     sort: 'created_at',
   });
