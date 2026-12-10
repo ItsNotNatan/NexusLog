@@ -97,8 +97,11 @@ const criarResposta = (res, promessaID) => {
     })
     .catch(error => {
       console.log("\n❌ [FALHA CRÍTICA] Erro no momento de salvar no banco:");
-      console.error(error); 
-      res.status(500).json({ sucesso: false, erro: 'Falha ao processar solicitação.' });
+      console.error(error);
+      res.status(error.statusCode || 500).json({
+        sucesso: false,
+        erro: error.publicMessage || 'Falha ao processar solicitação.',
+      });
     });
 };
 
@@ -121,7 +124,10 @@ const atualizarStatus = async (req, res) => {
     res.status(200).json({ sucesso: true, mensagem: `Status updated para ${status}` });
   } catch (error) {
     console.error(`[Erro ao atualizar status da PS ${id}]:`, error);
-    res.status(500).json({ sucesso: false, erro: 'Falha ao atualizar o status na base de dados.' });
+    res.status(error.statusCode || 500).json({
+      sucesso: false,
+      erro: error.publicMessage || 'Falha ao atualizar o status na base de dados.',
+    });
   }
 };
 
