@@ -17,7 +17,10 @@ const compression = require('compression');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
+const jwt = require('jsonwebtoken');
+const { performance } = require('perf_hooks');
 const { Server } = require('socket.io');
+const db = require('./src/db');
 
 const PORT_API = process.env.PORT_API || 3002;
 const PORT_FRONT = process.env.PORT_FRONT || 8083;
@@ -46,9 +49,40 @@ const io = new Server(httpServer, {
 
 app.set('io', io);
 
+// A conexao global do AuthContext envia o JWT. Sockets publicos e invalidos
+// continuam podendo conectar, mas nao entram na contagem de usuarios online.
+const socketsPorUsuario = new Map();
+
+io.use((socket, next) => {
+  const auth = socket.handshake && socket.handshake.auth;
+  const token = auth && auth.token;
+
+  socket.data.usuarioId = null;
+  if (!token) return next();
+
+  try {
+    const usuario = jwt.verify(token, process.env.JWT_SECRET);
+    if (usuario && usuario.id) socket.data.usuarioId = String(usuario.id);
+  } catch (error) {
+    // Nao bloqueia sockets pre-existentes sem sessao; apenas nao os contabiliza.
+  }
+  return next();
+});
+
 io.on('connection', (socket) => {
+  const usuarioId = socket.data.usuarioId;
+  if (usuarioId) {
+    if (!socketsPorUsuario.has(usuarioId)) socketsPorUsuario.set(usuarioId, new Set());
+    socketsPorUsuario.get(usuarioId).add(socket.id);
+  }
+
   console.log(`🟢 [Frontend Conectado ao Radar] ID: ${socket.id}`);
   socket.on('disconnect', () => {
+    if (usuarioId && socketsPorUsuario.has(usuarioId)) {
+      const sockets = socketsPorUsuario.get(usuarioId);
+      sockets.delete(socket.id);
+      if (sockets.size === 0) socketsPorUsuario.delete(usuarioId);
+    }
     console.log(`🔴 [Frontend Desconectado] ID: ${socket.id}`);
   });
 });
@@ -137,6 +171,48 @@ app.use('/api/solicitacoes', solicitacoesRoutes);
 app.use('/api/filiais', filiaisRoutes);
 app.use('/api/configuracoes', configuracoesRoutes);
 app.use('/api/arquivos', arquivosRoutes);
+
+// Endpoint de metricas restrito ao proprio computador. O monitor local consulta
+// esta rota por 127.0.0.1; nenhum outro computador da rede recebe esses dados.
+app.get('/api/monitor/metrics', async (req, res) => {
+  const endereco = req.socket && req.socket.remoteAddress;
+  const acessoLocal = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(endereco);
+  if (!acessoLocal) {
+    return res.status(403).json({ sucesso: false, erro: 'Endpoint disponivel somente localmente.' });
+  }
+
+  const inicioEndpoint = performance.now();
+  let bancoMs = null;
+  let bancoOnline = false;
+  let erroBanco = null;
+  const inicioBanco = performance.now();
+
+  try {
+    // Consulta autenticada e real ao PocketBase, usando a colecao filiais.
+    await db.pagina('filiais', 1, 1, { fields: 'id' });
+    bancoMs = Number((performance.now() - inicioBanco).toFixed(1));
+    bancoOnline = true;
+  } catch (error) {
+    bancoMs = Number((performance.now() - inicioBanco).toFixed(1));
+    erroBanco = error && error.message ? error.message : 'Falha ao consultar o PocketBase.';
+  }
+
+  const processamentoApiMs = Number((performance.now() - inicioEndpoint).toFixed(1));
+  return res.json({
+    produto: 'NexusLog',
+    usuariosOnline: socketsPorUsuario.size,
+    servicos: {
+      api: 'online',
+      pocketbase: bancoOnline ? 'online' : 'offline',
+    },
+    latencia: {
+      processamentoApiMs,
+      bancoMs,
+    },
+    uptimeSegundos: Math.floor(process.uptime()),
+    erroBanco,
+  });
+});
 
 app.get('/api/health', (req, res) =>
   res.json({ ok: true, servico: 'NexusLog API', hora: new Date().toISOString() })
