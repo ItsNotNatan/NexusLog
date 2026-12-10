@@ -78,7 +78,10 @@ async function listarPorIds(colecao, campo, ids, opcoes = {}) {
   const unicos = [...new Set((ids || []).filter(Boolean).map(String))];
   if (unicos.length === 0) return [];
 
-  const TAMANHO_BLOCO = 50;
+  // Um bloco de 100 IDs reduz pela metade as viagens ao PocketBase
+  // em relação ao lote antigo de 50, sem disparar várias consultas simultâneas.
+  // A execução sequencial mantém a carga previsível no banco local.
+  const TAMANHO_BLOCO = 100;
   const encontrados = [];
 
   for (let i = 0; i < unicos.length; i += TAMANHO_BLOCO) {
