@@ -58,18 +58,22 @@ export const AuthProvider = ({ children }) => {
     iniciarSistema();
   }, []);
 
-  // 2. RADAR GLOBAL: Ouve as filiais em tempo real
+  // 2. RADAR GLOBAL: Ouve as filiais em tempo real.
+  // O JWT permite ao servidor contar usuarios autenticados sem contar abas duplicadas.
   useEffect(() => {
     const SOCKET_URL = urlDoServidor();
-    const socket = io(SOCKET_URL, { transports: ['websocket', 'polling'] });
-    
+    const socket = io(SOCKET_URL, {
+      transports: ['websocket', 'polling'],
+      auth: token ? { token } : {},
+    });
+
     socket.on('filiais_atualizadas', () => {
       console.log('⚡ AuthContext: Uma filial foi adicionada ou apagada! A sincronizar...');
       atualizarFiliaisGlobais();
     });
 
     return () => socket.disconnect();
-  }, []);
+  }, [token]);
 
   const logout = () => {
     setUsuario(null);
