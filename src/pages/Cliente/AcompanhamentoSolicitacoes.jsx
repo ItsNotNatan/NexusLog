@@ -1,0 +1,1310 @@
+// =================================================================
+// ARQUIVO: src/pages/Cliente/AcompanhamentoSolicitacoes/AcompanhamentoSolicitacoes.jsx
+// DESCRIÇÃO: Tabela principal com Data de Necessidade apenas para o tipo "Material"
+// =================================================================
+import React, { useState, useEffect, useContext, useMemo } from "react";
+import { useNavigate } from "react-router-dom";
+import "./AcompanhamentoSolicitacoes.css";
+import {
+  Search, ChevronRight, GitBranch, FileText,
+  RefreshCw, CheckCircle2, XCircle, Zap, Upload, AlertCircle, MapPin, 
+  Filter, Check, X, ChevronUp, ChevronDown, MessageSquare
+} from "lucide-react";
+
+import { AuthContext } from '../../../contexts/AuthContext';
+import { useAlert } from '../../../contexts/AlertContext';
+import DetalhesSolicitacao from "./Detalhes/DetalhesSolicitacao";
+import GerenciadorAnexos from "../../../components/GerenciadorAnexos/GerenciadorAnexos";
+import BotaoGerarPDF from "../../../components/BotaoGerarPDF/BotaoGerarPDF";
+import ScrollDuplo from "../../../components/ScrollDuplo/ScrollDuplo";
+import PaginacaoTabela from "../../../components/PaginacaoTabela/PaginacaoTabela";
+import { apiFetch, urlDoServidor, enviarArquivos } from '../../../services/api';
+import { io } from 'socket.io-client';
+
+import FiltroSolicitacoesModal from "../../../components/FiltroSolicitacoesModal/FiltroSolicitacoesModal";
+
+const renderBadgeStatus = (status) => {
+  switch (status) {
+    case "Pendente":
+    case "Em Separação":
+    case "Em Andamento":
+      return <span className="badge-status status-separacao"><RefreshCw size={14} className="animate-spin" /> {status}</span>;
+    case "Concluído":
+    case "Reintegrado":
+      return <span className="badge-status status-concluido"><CheckCircle2 size={14} /> {status}</span>;
+    case "Cancelado":
+    case "Recusado":
+      return <span className="badge-status status-cancelado"><XCircle size={14} /> {status}</span>;
+    default:
+      return <span className="badge-status">{status}</span>;
+  }
+};
+
+const obterClasseBadgeTipo = (tipo) => {
+  switch (tipo) {
+    case "Transfer. WBS":
+    case "Transferencia WBS":
+    case "General Stock": return "badge-tipo-amarelo";
+    case "Nota Fiscal":
+    case "Robótica": return "badge-tipo-roxo";
+    case "Entrada": return "badge-tipo-verde";
+    case "Crossdocking": return "badge-tipo-ciano";
+    case "Reintegração":
+    case "Reintegracao": return "badge-tipo-laranja";
+    case "Cancelado": return "badge-tipo-vermelho";
+    case "Material":
+    default: return "badge-tipo-azul";
+  }
+};
+
+const converterParaInputDateTime = (dataString) => {
+  if (!dataString || dataString === '-' || dataString === '—' || dataString === 'Disponível') return '';
+  
+  const partes = dataString.split(' ');
+  if (partes[0].includes('/')) {
+    const [dia, mes, ano] = partes[0].split('/');
+    let hora = '00:00';
+    
+    if (partes.length >= 3 && partes[2].includes(':')) {
+       hora = partes[2]; 
+    } else if (partes.length === 2 && partes[1].includes(':')) {
+       hora = partes[1]; 
+    }
+    
+    return `${ano}-${mes}-${dia}T${hora}`;
+  }
+  return '';
+};
+
+const formatarDataSimples = (dataIso) => {
+  if (!dataIso || dataIso === '-' || dataIso === '—' || dataIso === 'null') return "—";
+  
+  try {
+    if (dataIso.includes('/')) return dataIso;
+    const data = new Date(dataIso);
+    if (isNaN(data.getTime())) return "—";
+    
+    return data.toLocaleDateString('pt-BR', { timeZone: 'UTC' });
+  } catch (error) {
+    return "—";
+  }
+};
+
+const obterDataNecessidade = (item) => {
+  if (item.data_necessidade) return item.data_necessidade;
+  if (item.dataNecessidade) return item.dataNecessidade;
+  
+  if (item.itens && item.itens.length > 0) {
+    const primeiroItem = item.itens[0];
+    if (primeiroItem.data_necessidade) return primeiroItem.data_necessidade;
+    if (primeiroItem.dataNecessidade) return primeiroItem.dataNecessidade;
+  }
+  
+  return null;
+};
+
+const obterValorSeguroNumero = (valItem, valEstoque) => {
+  const processarNumero = (valor) => {
+    if (valor === undefined || valor === null || valor === '-' || valor === '') return 0;
+    
+    let limpo = String(valor).replace(/[^\d.,-]/g, '');
+    if (limpo.includes('.') && limpo.includes(',')) limpo = limpo.replace(/\./g, '').replace(',', '.');
+    else if (limpo.includes(',')) limpo = limpo.replace(',', '.');
+    
+    const numeroFinal = parseFloat(limpo);
+    return isNaN(numeroFinal) ? 0 : numeroFinal;
+  };
+
+  const num1 = processarNumero(valItem);
+  if (num1 > 0) return num1;
+  
+  const num2 = processarNumero(valEstoque);
+  if (num2 > 0) return num2;
+
+  return 0;
+};
+
+const obterValorSeguroTexto = (valItem, valEstoque) => {
+  const validar = (v) => v !== undefined && v !== null && String(v).trim() !== '' && String(v).trim() !== '-' && String(v).trim() !== 'null';
+  if (validar(valItem)) return valItem;
+  if (validar(valEstoque)) return valEstoque;
+  return '-';
+};
+
+// Normaliza os identificadores da mesma forma que o backend para evitar
+// liberar a aprovação por uma NF igual com Pedido de Compra diferente.
+const normalizarIdentificadorCrossdocking = (valor) => {
+  const normalizado = String(valor || '').trim().replace(/\s+/g, ' ').toUpperCase();
+  const invalidos = ['', '-', '—', '--', 'SEM-NF', 'SEM-PN', 'SEM-PEDIDO', 'N/A', 'NA'];
+  return invalidos.includes(normalizado) ? '' : normalizado;
+};
+
+// A tela só oferece aprovação quando a entrada corresponde aos identificadores
+// usados pelo servidor: NF + Pedido de Compra e, na Saída Parcial, também SAP.
+const obterSituacaoCrossdocking = (solicitacao, estoqueDisponivel = []) => {
+  if (solicitacao.tipo !== 'Crossdocking') {
+    return { pronto: true, mensagem: '' };
+  }
+
+  const itens = solicitacao.itensRaw || solicitacao.itens || [];
+  const nfEsperada = normalizarIdentificadorCrossdocking(
+    solicitacao.nfCrossdocking || (itens[0] && itens[0].nf_entrada)
+  );
+  const pedidoEsperado = normalizarIdentificadorCrossdocking(
+    solicitacao.documento_compras ||
+    ((itens.find((item) => item.documento_compras) || {}).documento_compras)
+  );
+
+  if (!nfEsperada || !pedidoEsperado) {
+    return { pronto: false, mensagem: 'Aguardando NF e Pedido de Compra válidos' };
+  }
+
+  const estoqueCorrespondente = estoqueDisponivel.filter((itemEstoque) => {
+    const nfEstoque = normalizarIdentificadorCrossdocking(itemEstoque.nf_entrada);
+    const pedidoEstoque = normalizarIdentificadorCrossdocking(itemEstoque.documento_compras);
+    return nfEstoque === nfEsperada && pedidoEstoque === pedidoEsperado;
+  });
+
+  if (estoqueCorrespondente.length === 0) {
+    return {
+      pronto: false,
+      mensagem: `Aguardando entrada da NF ${nfEsperada} / Pedido ${pedidoEsperado}`
+    };
+  }
+
+  const observacoes = String(solicitacao.observacoes || '');
+  const ehParcial = /sa[íi]da\s+parcial/i.test(observacoes) ||
+    (itens.length > 0 && !/sa[íi]da\s+total/i.test(observacoes));
+
+  if (ehParcial) {
+    if (itens.length === 0) {
+      return { pronto: false, mensagem: 'Aguardando os itens da Saída Parcial' };
+    }
+
+    for (const itemSolicitado of itens) {
+      const sapEsperado = normalizarIdentificadorCrossdocking(itemSolicitado.desenho_sap_manual);
+      if (!sapEsperado) {
+        return { pronto: false, mensagem: 'Saída Parcial com Desenho SAP não informado' };
+      }
+
+      const sapEncontrado = estoqueCorrespondente.some((itemEstoque) =>
+        normalizarIdentificadorCrossdocking(itemEstoque.desenho_sap) === sapEsperado
+      );
+
+      if (!sapEncontrado) {
+        return {
+          pronto: false,
+          mensagem: `Aguardando entrada do Desenho SAP ${sapEsperado}`
+        };
+      }
+    }
+  }
+
+  return { pronto: true, mensagem: '' };
+};
+
+// Retorna true somente quando a solicitação realmente possui uma ação de aprovação disponível.
+const estaProntaParaAprovacao = (solicitacao, estoqueDisponivel = []) => {
+  if (solicitacao.status !== 'Pendente') return false;
+  if (solicitacao.statusExibicao === 'Reintegrado') return false;
+  if (solicitacao.statusExibicao === 'Cancelado' && solicitacao.tipo !== 'Cancelado') return false;
+
+  return obterSituacaoCrossdocking(solicitacao, estoqueDisponivel).pronto;
+};
+
+export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
+  const { estoqueAtual, carregandoInicial, filiaisGlobais } = useContext(AuthContext);
+  const { showAlert, showConfirm, showLoading, closeAlert } = useAlert();
+  const navigate = useNavigate();
+
+  const obterNomeFilialDinamico = (codigo) => {
+    if (!codigo) return 'N/D';
+    if (codigo === 'TODOS') return 'Todas as Filiais';
+    const filial = filiaisGlobais.find(f => f.id === codigo);
+    return filial ? filial.nome : codigo;
+  };
+
+  useEffect(() => {
+    if (!carregandoInicial) {
+      if (perfil === 'cliente' && estoqueAtual === 'TODOS') {
+        showAlert("Ação Restrita", "Para visualizar o acompanhamento, selecione uma filial específica no topo da página.", "warning");
+        navigate('/cliente/consulta-estoque');
+      }
+    }
+  }, [estoqueAtual, perfil, navigate, showAlert, carregandoInicial]);
+
+  const [dadosTabela, setDadosTabela] = useState([]);
+  const [estoque, setEstoque] = useState([]);
+  // Total real informado pelo backend (sem depender do limite de registros carregados).
+  const [totalSolicitacoesBackend, setTotalSolicitacoesBackend] = useState(0);
+  const [filtroAtivo, setFiltroAtivo] = useState("Todos");
+  const [carregando, setCarregando] = useState(true);
+  const [carregandoDetalhes, setCarregandoDetalhes] = useState(null); 
+  const [filtroStatus, setFiltroStatus] = useState("Todos");
+  const [somentePrecisamAprovar, setSomentePrecisamAprovar] = useState(false);
+  const [linhaExpandida, setLinhaExpandida] = useState(null);
+  const [anexosNovos, setAnexosNovos] = useState([]);
+  
+  const [observacaoTemp, setObservacaoTemp] = useState('');
+
+  const [ordenacao, setOrdenacao] = useState({ coluna: 'dataCriacaoISO', direcao: 'desc' });
+  const [paginaAtual, setPaginaAtual] = useState(1);
+  // O Cliente inicia com 2.000; a Logística mantém 10 como padrão, mas ambos podem selecionar até 2.000.
+  const [itensPorPagina, setItensPorPagina] = useState(perfil === 'cliente' ? 2000 : 10);
+
+  const [termoPesquisaInput, setTermoPesquisaInput] = useState("");
+  const [termoPesquisaFiltro, setTermoPesquisaFiltro] = useState("");
+
+  useEffect(() => {
+    const atraso = setTimeout(() => {
+      setTermoPesquisaFiltro(termoPesquisaInput);
+    }, 350);
+    return () => clearTimeout(atraso);
+  }, [termoPesquisaInput]);
+
+  const [modalFiltroAberto, setModalFiltroAberto] = useState(false);
+  const [filtrosAvancados, setFiltrosAvancados] = useState({
+    tipo: '', id: '', solicitante: '', wbs: '', sap: '', nf: '', pl: '', filial: '', destino: '', statusExibicao: ''
+  });
+
+  const [editandoDataId, setEditandoDataId] = useState(null);
+  const [dataTemporaria, setDataTemporaria] = useState("");
+
+  let usuarioLogado = {};
+  try {
+    const dadosUsuario = localStorage.getItem('@NexusLog:usuario');
+    if (dadosUsuario && dadosUsuario !== 'undefined') {
+      usuarioLogado = JSON.parse(dadosUsuario);
+    }
+  } catch (erro) { }
+
+  const isOperador = String(usuarioLogado.cargo || '').toLowerCase().trim().includes('operador');
+  const listaFiltros = ["Todos", "Material", "Transfer. WBS", "Nota Fiscal", "Entrada", "Crossdocking", "Reintegração", "Robótica", "General Stock"];
+
+  const mapEstoque = useMemo(() => {
+    const map = {};
+    estoque.forEach(e => { map[e.id] = e; });
+    return map;
+  }, [estoque]);
+
+  useEffect(() => {
+    if (perfil === 'cliente' && estoqueAtual === 'TODOS') return;
+
+    const processarESetarSolicitacoes = (novasSolicitacoes) => {
+      const idsCanceladosSet = new Set();
+      novasSolicitacoes.forEach(sol => {
+        if (sol.tipo === 'Cancelado' && sol.status !== 'Recusado' && sol.observacoes) {
+          const matches = sol.observacoes.match(/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/);
+          if (matches) idsCanceladosSet.add(matches[0]);
+        }
+      });
+
+      const dadosFormatados = novasSolicitacoes.map((item) => {
+        let acaoTipo = "select";
+        let acaoValor = item.status;
+        let statusDestinoAprovacao = item.tipo === "Entrada" ? "Concluído" : "Em Separação";
+
+        if (item.status === "Pendente") {
+          acaoTipo = "botao";
+          acaoValor = "Aprovar";
+        } else if (item.status === "Em Separação" || item.status === "Em Andamento") {
+          acaoValor = "Em Separação";
+        }
+
+        let numeroPL = "-";
+        if (item.status !== "Pendente" && item.status !== "Cancelado" && item.status !== "Recusado") {
+          numeroPL = item.pl || item.bs || "-";
+        }
+
+        let statusFinalVisual = item.status;
+        if (item.tipo !== 'Cancelado' && idsCanceladosSet.has(item.id)) {
+          statusFinalVisual = 'Cancelado';
+        }
+
+        const wbsProcura = item.wbs || '—';
+        const destinoProcura = item.destino || 'Não informado';
+        const idProcura = item.ps || item.id;
+        const solicitanteProcura = item.solicitante || '';
+        const textoBuscavel = `${idProcura} ${solicitanteProcura} ${wbsProcura} ${destinoProcura} ${numeroPL}`.toLowerCase();
+
+        const necessidadeCrua = obterDataNecessidade(item);
+
+        // ✨ INTEGRAÇÃO DAS "LINHAS" PARA ROBÓTICA E GENERAL STOCK
+        const isRoboticaOuGeneral = item.tipo === 'Robótica' || item.tipo === 'General Stock';
+        let detalhesQuantidade = item.itens?.length || 0;
+        
+        if (isRoboticaOuGeneral && item.observacoes && item.observacoes !== 'null') {
+          const obsLimpa = String(item.observacoes).split('[RECUSADO]:')[0].trim();
+          if (!isNaN(Number(obsLimpa))) {
+            detalhesQuantidade = Number(obsLimpa);
+          }
+        }
+
+        return {
+          ...item,
+          idOriginal: item.idOriginal || item.id,
+          id: idProcura,
+          statusExibicao: statusFinalVisual,
+          statusDestinoAprovacao: statusDestinoAprovacao,
+          acaoTipo: acaoTipo,
+          acaoValor: acaoValor,
+          dataSolicitacao: item.dataSolicitacao || "-",
+          dataCriacaoISO: item.created_at || item.dataCriacaoISO || item.dataSolicitacao, 
+          dataEntrega: item.dataEntrega || "-",
+          
+          dataNecessidadeOriginal: necessidadeCrua,
+          dataNecessidadeFormatada: formatarDataSimples(necessidadeCrua),
+
+          pl: numeroPL,
+          wbs: wbsProcura, 
+          destino: destinoProcura,
+          filial: item.filial_origem_id || item.filial || '-',
+          observacoes_logistica: item.observacoes_logistica || '',
+          textoBuscavel: textoBuscavel,
+          itensRaw: item.itens || [],
+          anexos: item.anexos || [],
+          detalhesCompletos: false,
+          
+          // ✨ EXPORTANDO O VALOR DE LINHAS PARA A TABELA VISUAL
+          qtdMovimentada: detalhesQuantidade,
+          unidadeMedida: isRoboticaOuGeneral ? 'linhas' : 'itens'
+        };
+      });
+
+      setDadosTabela(prevTabela => {
+        const tabelaMapa = new Map(prevTabela.map(t => [t.idOriginal, t]));
+        return dadosFormatados.map(novo => {
+          const antigo = tabelaMapa.get(novo.idOriginal);
+          if (antigo && antigo.detalhesCompletos) {
+            return { 
+              ...novo, 
+              itensRaw: antigo.itensRaw, 
+              anexos: antigo.anexos, 
+              observacoes_logistica: antigo.observacoes_logistica, 
+              detalhesCompletos: true 
+            };
+          }
+          return novo;
+        });
+      });
+    };
+
+    // Cada consulta busca 500 registros para respeitar o limite do PocketBase.
+    // Nesta tela, tanto Cliente quanto Logística podem carregar até 2.000
+    // solicitações, permitindo selecionar esse valor em "Itens por página".
+    const buscarSolicitacoesAcompanhamento = async () => {
+      const limitePorConsulta = 500;
+      const limiteTotal = 2000;
+      const urlBase = `/solicitacoes/listar?limit=${limitePorConsulta}&filial=${encodeURIComponent(estoqueAtual)}&resumido=true`;
+
+      const primeiraResposta = await apiFetch(`${urlBase}&page=1`);
+      if (!primeiraResposta?.sucesso) return primeiraResposta;
+
+      const primeiraPagina = Array.isArray(primeiraResposta.dados) ? primeiraResposta.dados : [];
+      const totalDisponivel = Number(primeiraResposta.total) || primeiraPagina.length;
+      const paginasNecessarias = Math.min(
+        limiteTotal / limitePorConsulta,
+        Math.ceil(totalDisponivel / limitePorConsulta)
+      );
+
+      if (paginasNecessarias <= 1) {
+        return { ...primeiraResposta, dados: primeiraPagina };
+      }
+
+      const respostasRestantes = await Promise.all(
+        Array.from({ length: paginasNecessarias - 1 }, (_, indice) =>
+          apiFetch(`${urlBase}&page=${indice + 2}`)
+        )
+      );
+
+      const respostaComFalha = respostasRestantes.find((resposta) => !resposta?.sucesso);
+      if (respostaComFalha) return respostaComFalha;
+
+      const dadosCombinados = [
+        ...primeiraPagina,
+        ...respostasRestantes.flatMap((resposta) =>
+          Array.isArray(resposta.dados) ? resposta.dados : []
+        ),
+      ].slice(0, limiteTotal);
+
+      return { ...primeiraResposta, dados: dadosCombinados };
+    };
+
+    const buscarDadosIniciais = async () => {
+      try {
+        setCarregando(true);
+
+        const [resultadoSol, resultadoEst] = await Promise.all([
+          buscarSolicitacoesAcompanhamento(),
+          apiFetch(`/estoque/listar?filial=${estoqueAtual}`)
+        ]);
+
+        if (resultadoEst.sucesso) setEstoque(resultadoEst.dados);
+
+        if (resultadoSol.sucesso) {
+          // No Painel da Logística, usa a contagem completa retornada pelo backend.
+          // O campo totalItems do PocketBase não é limitado ao número de linhas desta resposta.
+          if (perfil === 'logistica' && resultadoSol.total !== undefined && resultadoSol.total !== null) {
+            const totalRecebido = Number(resultadoSol.total);
+            if (Number.isFinite(totalRecebido)) {
+              setTotalSolicitacoesBackend(totalRecebido);
+            }
+          }
+
+          processarESetarSolicitacoes(resultadoSol.dados);
+        } else {
+          showAlert("Erro Operacional", resultadoSol.erro || 'Falha ao buscar dados.', "error");
+        }
+      } catch (error) {
+        showAlert("Falha de Conexão", `Verifique se o servidor está ativo. Erro: ${error.message}`, "error");
+      } finally {
+        setCarregando(false);
+      }
+    };
+
+    buscarDadosIniciais();
+
+    const SOCKET_URL = urlDoServidor();
+    const socket = io(SOCKET_URL, { transports: ['websocket', 'polling'] });
+    
+    socket.on('solicitacoes_atualizadas', async (payload) => {
+      if (payload && payload.filialOrigem && payload.filialOrigem !== estoqueAtual && estoqueAtual !== 'TODOS') return; 
+
+      try {
+        const resultadoSol = await buscarSolicitacoesAcompanhamento();
+        if (resultadoSol.sucesso) {
+          // Mantém o contador correto também após atualizações via Socket.IO.
+          if (perfil === 'logistica' && resultadoSol.total !== undefined && resultadoSol.total !== null) {
+            const totalRecebido = Number(resultadoSol.total);
+            if (Number.isFinite(totalRecebido)) {
+              setTotalSolicitacoesBackend(totalRecebido);
+            }
+          }
+
+          processarESetarSolicitacoes(resultadoSol.dados);
+        }
+      } catch (e) {
+        console.warn("Falha na atualização silenciosa dupla via socket.", e);
+      }
+    });
+
+    return () => socket.disconnect();
+  }, [estoqueAtual, perfil, showAlert]);
+
+  useEffect(() => { setPaginaAtual(1); }, [filtroAtivo, filtroStatus, somentePrecisamAprovar, termoPesquisaFiltro, filtrosAvancados, ordenacao]);
+
+  const getItensEnriquecidos = (linha) => {
+    if (!linha.itensRaw) return [];
+    return linha.itensRaw.map(it => {
+      const itemFisico = it.estoque_id ? mapEstoque[it.estoque_id] : null;
+      return {
+        ...it,
+        desenho_sap_manual: obterValorSeguroTexto(it.desenho_sap_manual || it.desenho_sap, itemFisico?.desenho_sap),
+        part_number_manual: obterValorSeguroTexto(it.part_number_manual || it.part_number, itemFisico?.part_number),
+        descricao_manual: obterValorSeguroTexto(it.descricao_manual || it.descricao, itemFisico?.descricao),
+        fabricante_enriquecido: obterValorSeguroTexto(it.fabricante || it.fabricante_manual, itemFisico?.fabricante),
+        valor_unitario_enriquecido: obterValorSeguroNumero(it.valor_unitario_manual || it.valor_unitario || it.poNetPrice, itemFisico?.valor_unitario),
+        referencia: obterValorSeguroTexto(it.referencia, itemFisico?.referencia),
+        fornecedor: obterValorSeguroTexto(it.fornecedor, itemFisico?.fornecedor),
+        nf_entrada: obterValorSeguroTexto(it.nf_entrada, itemFisico?.nf_entrada),
+        wbs_element: obterValorSeguroTexto(it.wbs_element || it.wbs, itemFisico?.wbs),
+        nome_projeto: obterValorSeguroTexto(it.nome_projeto, itemFisico?.nome_projeto),
+        emissao_nf: obterValorSeguroTexto(it.emissao_nf, itemFisico?.emissao_nf),
+        receb_nf: obterValorSeguroTexto(it.receb_nf, itemFisico?.receb_nf),
+        documento_compras: obterValorSeguroTexto(it.documento_compras, itemFisico?.documento_compras),
+        centro: obterValorSeguroTexto(it.centro, itemFisico?.centro),
+        deposito: obterValorSeguroTexto(it.deposito, itemFisico?.deposito),
+        alocacao: obterValorSeguroTexto(it.alocacao, itemFisico?.alocacao),
+        unidade_medida_manual: obterValorSeguroTexto(it.unidade_medida_manual, itemFisico?.unidade_medida)
+      };
+    });
+  };
+
+  const verificaFiltroAvancado = (valorItem, valorFiltro) => {
+    if (!valorFiltro) return true; 
+    const tagsArray = String(valorFiltro).split(',');
+    return tagsArray.includes(String(valorItem));
+  };
+
+  const quantidadePrecisamAprovar = useMemo(() => (
+    dadosTabela.filter((item) => estaProntaParaAprovacao(item, estoque)).length
+  ), [dadosTabela, estoque]);
+
+  const handleLimparFiltros = () => {
+    setFiltrosAvancados({ tipo: '', id: '', solicitante: '', wbs: '', sap: '', nf: '', pl: '', filial: '', destino: '', statusExibicao: '' });
+  };
+
+  const dadosFiltrados = useMemo(() => {
+    return dadosTabela.filter((item) => {
+      if (estoqueAtual && estoqueAtual !== 'TODOS' && item.filial !== estoqueAtual) return false;
+      if (somentePrecisamAprovar && !estaProntaParaAprovacao(item, estoque)) return false;
+
+      if (filtroStatus !== 'Todos') {
+        if (filtroStatus === 'Pendente' && item.status !== 'Pendente') return false;
+        if (filtroStatus === 'Em Andamento' && (item.status !== 'Em Separação' && item.status !== 'Em Andamento')) return false;
+        if (filtroStatus === 'Concluído' && (item.status !== 'Concluído' && item.statusExibicao !== 'Reintegrado')) return false;
+        if (filtroStatus === 'Recusado' && item.status !== 'Recusado') return false;
+        if (filtroStatus === 'Cancelado' && (item.status !== 'Cancelado' && item.statusExibicao !== 'Cancelado')) return false;
+      }
+
+      const tipoMapeado = filtroAtivo === "Transfer. WBS" ? "Transferencia WBS" : filtroAtivo === "Reintegração" ? "Reintegracao" : filtroAtivo;
+      if (filtroAtivo !== "Todos" && item.tipo !== tipoMapeado && item.tipo !== filtroAtivo) return false;
+
+      if (filtrosAvancados.wbs) {
+        const batePrincipal = verificaFiltroAvancado(item.wbs, filtrosAvancados.wbs);
+        const bateItens = item.itensRaw?.some(it => verificaFiltroAvancado(it.wbs_element || it.wbs, filtrosAvancados.wbs));
+        if (!batePrincipal && !bateItens) return false;
+      }
+
+      if (filtrosAvancados.sap) {
+        const bateItens = item.itensRaw?.some(it => verificaFiltroAvancado(it.desenho_sap_manual || it.desenho_sap, filtrosAvancados.sap));
+        if (!bateItens) return false;
+      }
+
+      if (filtrosAvancados.nf) {
+        const batePrincipal = verificaFiltroAvancado(item.nfCrossdocking, filtrosAvancados.nf);
+        const bateItens = item.itensRaw?.some(it => verificaFiltroAvancado(it.nf_entrada || it.nfEntrada || it.nf, filtrosAvancados.nf));
+        if (!batePrincipal && !bateItens) return false;
+      }
+
+      if (!verificaFiltroAvancado(item.tipo, filtrosAvancados.tipo)) return false;
+      if (!verificaFiltroAvancado(item.id, filtrosAvancados.id)) return false;
+      if (!verificaFiltroAvancado(item.solicitante, filtrosAvancados.solicitante)) return false;
+      if (!verificaFiltroAvancado(item.pl, filtrosAvancados.pl)) return false;
+      if (!verificaFiltroAvancado(item.filial, filtrosAvancados.filial)) return false;
+      if (!verificaFiltroAvancado(item.destino, filtrosAvancados.destino)) return false;
+      if (!verificaFiltroAvancado(item.statusExibicao, filtrosAvancados.statusExibicao)) return false;
+
+      if (termoPesquisaFiltro) {
+        const termo = termoPesquisaFiltro.toLowerCase();
+        if (!item.textoBuscavel.includes(termo)) return false;
+      }
+      return true;
+    });
+  }, [dadosTabela, estoqueAtual, estoque, filtroStatus, somentePrecisamAprovar, filtroAtivo, filtrosAvancados, termoPesquisaFiltro]);
+
+  const dadosOrdenados = useMemo(() => {
+    const { coluna, direcao } = ordenacao;
+    if (!coluna) return dadosFiltrados;
+
+    const copia = [...dadosFiltrados];
+    copia.sort((a, b) => {
+      let valA = a[coluna] || '';
+      let valB = b[coluna] || '';
+
+      if (coluna === 'dataCriacaoISO' || coluna === 'dataEntrega') {
+        valA = new Date(valA).getTime() || 0;
+        valB = new Date(valB).getTime() || 0;
+      }
+      else if (coluna === 'dataNecessidadeOriginal') {
+        valA = a.dataNecessidadeOriginal ? new Date(a.dataNecessidadeOriginal).getTime() : 0;
+        valB = b.dataNecessidadeOriginal ? new Date(b.dataNecessidadeOriginal).getTime() : 0;
+      }
+      else if (typeof valA === 'string') {
+        valA = valA.toLowerCase();
+        valB = String(valB).toLowerCase();
+      }
+
+      if (valA < valB) return direcao === 'asc' ? -1 : 1;
+      if (valA > valB) return direcao === 'asc' ? 1 : -1;
+      return 0;
+    });
+
+    return copia;
+  }, [dadosFiltrados, ordenacao]);
+
+  const kpis = useMemo(() => {
+    return {
+      // Na Logística, mostra todas as solicitações da filial, mesmo que a
+      // consulta de registros tenha retornado somente os primeiros 1.000.
+      // No perfil Cliente, preserva o cálculo anterior.
+      total: perfil === 'logistica' ? totalSolicitacoesBackend : dadosOrdenados.length,
+      pendentes: dadosOrdenados.filter((item) => item.status === "Pendente").length,
+      andamento: dadosOrdenados.filter((item) => item.status === "Em Separação" || item.status === "Em Andamento").length,
+      concluidos: dadosOrdenados.filter((item) => item.status === "Concluído" || item.statusExibicao === "Reintegrado").length,
+      recusados: dadosOrdenados.filter((item) => item.status === "Recusado").length,
+      cancelados: dadosOrdenados.filter((item) => item.status === "Cancelado" || item.statusExibicao === "Cancelado").length,
+    };
+  }, [dadosOrdenados, perfil, totalSolicitacoesBackend]);
+
+  const { dadosPaginados, totalPaginas, totalRegistrosFiltrados, indexPrimeiroItem, indexUltimoItem } = useMemo(() => {
+    const totalRegistros = dadosOrdenados.length;
+    const paginas = Math.max(1, Math.ceil(totalRegistros / itensPorPagina));
+    const start = (paginaAtual - 1) * itensPorPagina;
+    const end = paginaAtual * itensPorPagina;
+    return {
+      dadosPaginados: dadosOrdenados.slice(start, end),
+      totalPaginas: paginas,
+      totalRegistrosFiltrados: totalRegistros,
+      indexPrimeiroItem: start,
+      indexUltimoItem: end
+    };
+  }, [dadosOrdenados, paginaAtual, itensPorPagina]);
+
+  const lidarComMudancaStatus = async (idSolicitacao, novoStatus) => {
+    const confirmar = await showConfirm("Alterar Status", `Tem certeza que deseja mudar o status para "${novoStatus}"?`, "warning", "Sim, Mudar");
+    if (!confirmar) return;
+
+    let motivo = null;
+    if (novoStatus === 'Recusado' || novoStatus === 'Cancelado') {
+      motivo = window.prompt("Por favor, informe o motivo da recusa/cancelamento:");
+      if (!motivo) return;
+    }
+
+    try {
+      const dados = await apiFetch(`/solicitacoes/${idSolicitacao}/status`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: novoStatus, motivo_recusa: motivo })
+      });
+
+      if (dados.sucesso) {
+        const solAlterada = dadosTabela.find(s => s.idOriginal === idSolicitacao);
+        if (solAlterada && solAlterada.tipo === 'Cancelado' && (novoStatus === 'Em Separação' || novoStatus === 'Concluído')) {
+          showAlert("Cancelamento Aprovado", "O pedido original foi cancelado e o estoque devolvido com sucesso.", "success");
+          setTimeout(() => window.location.reload(), 1500);
+          return;
+        }
+
+        setDadosTabela(prev => prev.map(sol => {
+          if (sol.idOriginal === idSolicitacao) {
+            let novoPl = sol.pl;
+            if (dados.numeroPL) novoPl = `PL #${dados.numeroPL}`;
+            else if ((novoStatus === 'Em Separação' || novoStatus === 'Concluído') && sol.pl === '-') novoPl = `PL-${sol.idOriginal}`;
+            return {
+              ...sol,
+              status: novoStatus, statusExibicao: novoStatus, acaoValor: novoStatus,
+              pl: (novoStatus === 'Pendente' || novoStatus === 'Recusado' || novoStatus === 'Cancelado') ? '-' : novoPl,
+              acaoTipo: novoStatus === 'Pendente' ? 'botao' : 'select',
+              textoBuscavel: `${sol.id} ${sol.solicitante} ${sol.wbs} ${sol.destino} ${novoPl}`.toLowerCase()
+            };
+          }
+          return sol;
+        }));
+        showAlert("Status Atualizado", `A solicitação foi atualizada para ${novoStatus} com sucesso!`, "success");
+      } else {
+        showAlert("Erro de Servidor", `Erro ao atualizar o status: ${dados.erro || 'Desconhecido'}`, "error");
+      }
+    } catch (error) {
+      showAlert("Falha de Conexão", "Não foi possível ligar ao servidor ao atualizar o status.", "error");
+    }
+  };
+
+  const lidarComMudancaDataEntrega = async (idSolicitacao, novaData) => {
+    try {
+      const dados = await apiFetch(`/solicitacoes/${idSolicitacao}/local`, {
+        method: 'PATCH',
+        body: JSON.stringify({ data_entrega: novaData ? new Date(novaData).toISOString() : null })
+      });
+
+      if (dados.sucesso) {
+        let dataFormatada = '—';
+        if (novaData) {
+          const dataObj = new Date(novaData);
+          const dia = String(dataObj.getDate()).padStart(2, '0');
+          const mes = String(dataObj.getMonth() + 1).padStart(2, '0');
+          const ano = dataObj.getFullYear();
+          const hora = String(dataObj.getHours()).padStart(2, '0');
+          const min = String(dataObj.getMinutes()).padStart(2, '0');
+          dataFormatada = `${dia}/${mes}/${ano} às ${hora}:${min}`;
+        }
+
+        setDadosTabela(prev => prev.map(sol => {
+          if (sol.idOriginal === idSolicitacao) return { ...sol, dataEntrega: dataFormatada };
+          return sol;
+        }));
+        showAlert("Data Atualizada", "A data e hora de entrega foram atualizadas com sucesso!", "success");
+      } else {
+        showAlert("Erro", dados.erro || "Falha ao salvar a data de entrega.", "error");
+      }
+    } catch (error) {
+      showAlert("Erro de Conexão", "Não foi possível conectar ao servidor.", "error");
+    }
+  };
+
+  const toggleLinha = async (idUnico, idOriginal) => {
+    if (linhaExpandida === idUnico) {
+      setLinhaExpandida(null);
+      setAnexosNovos([]);
+      setObservacaoTemp('');
+      return;
+    }
+
+    const linhaAtual = dadosTabela.find(s => s.idOriginal === idOriginal);
+    
+    if (linhaAtual) {
+      setObservacaoTemp(linhaAtual.observacoes_logistica || '');
+    }
+
+    if (linhaAtual && !linhaAtual.detalhesCompletos) {
+      setCarregandoDetalhes(idUnico);
+      try {
+        const res = await apiFetch(`/solicitacoes/${idOriginal}/detalhes`);
+        if (res.sucesso) {
+          
+          setObservacaoTemp(res.dados.observacoes_logistica || '');
+
+          setDadosTabela(prev => prev.map(sol => {
+            if (sol.idOriginal === idOriginal) {
+              return {
+                ...sol,
+                itensRaw: res.dados.itens || [],
+                anexos: res.dados.anexos || [],
+                observacoes_logistica: res.dados.observacoes_logistica || '',
+                statusExibicao: res.dados.status === 'Concluído' && res.dados.itens?.every(i => Number(i.quantidade_solicitada) === 0) ? 'Reintegrado' : sol.statusExibicao,
+                detalhesCompletos: true
+              };
+            }
+            return sol;
+          }));
+        }
+      } catch (err) {
+        showAlert("Erro", "Não foi possível transferir os detalhes desta solicitação.", "error");
+        setCarregandoDetalhes(null);
+        return;
+      }
+      setCarregandoDetalhes(null);
+    }
+
+    setLinhaExpandida(idUnico);
+    setAnexosNovos([]);
+  };
+
+  const handleSalvarObservacaoLogistica = async (idSolicitacao) => {
+    try {
+      const dados = await apiFetch(`/solicitacoes/${idSolicitacao}/observacoes-logistica`, {
+        method: 'PATCH',
+        body: JSON.stringify({ observacoes_logistica: observacaoTemp })
+      });
+
+      if (dados.sucesso) {
+        showAlert("Sucesso!", "Observações internas salvas na base de dados.", "success");
+        setDadosTabela(prev => prev.map(sol => 
+          sol.idOriginal === idSolicitacao 
+            ? { ...sol, observacoes_logistica: observacaoTemp } 
+            : sol
+        ));
+      } else {
+        showAlert("Erro", dados.erro || "Falha ao gravar as observações.", "error");
+      }
+    } catch (error) {
+      showAlert("Erro de Conexão", "Falha ao conectar com o servidor.", "error");
+    }
+  };
+
+  const handleDeletarAnexo = async (idSolicitacao, anexo) => {
+    const confirmar = await showConfirm("Excluir Anexo", `Tem a certeza que deseja apagar o ficheiro "${anexo.nome_arquivo}"?`, "error", "Sim, Apagar");
+    if (!confirmar) return;
+
+    try {
+      const dados = await apiFetch(`/solicitacoes/anexo/${anexo.id}`, { method: "DELETE" });
+      if (dados.sucesso) {
+        setDadosTabela((prev) => prev.map((sol) => {
+          if (sol.idOriginal === idSolicitacao) return { ...sol, anexos: sol.anexos.filter((a) => a.id !== anexo.id) };
+          return sol;
+        }));
+      } else {
+        showAlert("Erro", "Não foi possível apagar o anexo.", "error");
+      }
+    } catch (error) {
+      showAlert("Erro de Conexão", "Falha ao comunicar com o servidor.", "error");
+    }
+  };
+
+  const handleEnviarAnexosExtras = async (idSolicitacao) => {
+    if (anexosNovos.length === 0) return;
+
+    try {
+      setCarregando(true);
+      let anexosProcessados = [];
+      try {
+        anexosProcessados = await enviarArquivos(anexosNovos);
+      } catch (erroUpload) {
+        showAlert("Erro no Anexo", erroUpload.message || "Falha ao anexar os ficheiros.", "error");
+        setCarregando(false);
+        return;
+      }
+
+      const dados = await apiFetch(`/solicitacoes/${idSolicitacao}/anexos`, { method: "POST", body: JSON.stringify({ anexos: anexosProcessados }) });
+
+      if (dados.sucesso) {
+        showAlert("Sucesso!", "Novos anexos integrados na base de dados com sucesso.", "success");
+        setAnexosNovos([]);
+        setLinhaExpandida(null);
+        window.location.reload();
+      } else {
+        showAlert("Erro do Servidor", dados.erro, "error");
+      }
+    } catch (error) {
+      showAlert("Erro de Conexão", "Falha ao conectar com o servidor.", "error");
+    } finally {
+      setCarregando(false);
+    }
+  };
+
+  const HeaderOrdenavel = ({ coluna, label, estiloAdicional = {} }) => {
+    const isAtiva = ordenacao.coluna === coluna;
+    
+    const handleOrdenar = () => {
+      setOrdenacao(prev => ({
+        coluna,
+        direcao: prev.coluna === coluna && prev.direcao === 'asc' ? 'desc' : 'asc'
+      }));
+    };
+
+    return (
+      <th onClick={handleOrdenar} style={{ cursor: 'pointer', userSelect: 'none', transition: 'background-color 0.2s', ...estiloAdicional }} 
+          onMouseOver={(e) => e.currentTarget.style.backgroundColor = '#f1f5f9'}
+          onMouseOut={(e) => e.currentTarget.style.backgroundColor = 'transparent'}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+          {label}
+          <div style={{ display: 'flex', flexDirection: 'column', color: isAtiva ? '#2563eb' : '#cbd5e1' }}>
+            {isAtiva ? (
+              ordenacao.direcao === 'asc' ? <ChevronUp size={14} strokeWidth={3} /> : <ChevronDown size={14} strokeWidth={3} />
+            ) : (
+              <ChevronDown size={14} />
+            )}
+          </div>
+        </div>
+      </th>
+    );
+  };
+
+  if (carregandoInicial || (perfil === 'cliente' && estoqueAtual === 'TODOS')) return null;
+
+  return (
+    <div className="acompanhamento-wrapper">
+      <header className="acompanhamento-cabecalho">
+        <h1>{perfil === "logistica" ? "Painel Geral de Solicitações" : "Acompanhamento de Solicitações"}</h1>
+        <p>{perfil === "logistica" ? "Gerencie todas as solicitações — materiais, WBS, NFs, entradas, crossdocking e reintegrações" : "Visualize todas as solicitações abertas do sistema"}</p>
+      </header>
+
+      <div className="kpis-linha">
+        <div className={`kpi-card-resumo kpi-total ${filtroStatus === "Todos" ? "ativo" : ""}`} onClick={() => setFiltroStatus("Todos")}>
+          <span>Total</span><strong>{kpis.total}</strong>
+        </div>
+        <div className={`kpi-card-resumo kpi-pendentes ${filtroStatus === "Pendente" ? "ativo" : ""}`} onClick={() => setFiltroStatus("Pendente")}>
+          <span>Pendentes</span><strong>{kpis.pendentes}</strong>
+        </div>
+        <div className={`kpi-card-resumo kpi-andamento ${filtroStatus === "Em Andamento" ? "ativo" : ""}`} onClick={() => setFiltroStatus("Em Andamento")}>
+          <span>Em Separação</span><strong>{kpis.andamento}</strong>
+        </div>
+        <div className={`kpi-card-resumo kpi-concluidos ${filtroStatus === "Concluído" ? "ativo" : ""}`} onClick={() => setFiltroStatus("Concluído")}>
+          <span>Concluídos</span><strong>{kpis.concluidos}</strong>
+        </div>
+        <div className={`kpi-card-resumo kpi-recusados ${filtroStatus === "Recusado" ? "ativo" : ""}`} onClick={() => setFiltroStatus("Recusado")}>
+          <span>Recusados</span><strong>{kpis.recusados}</strong>
+        </div>
+        <div className={`kpi-card-resumo kpi-cancelados ${filtroStatus === "Cancelado" ? "ativo" : ""}`} onClick={() => setFiltroStatus("Cancelado")}>
+          <span>Cancelados</span><strong>{kpis.cancelados}</strong>
+        </div>
+      </div>
+
+      <div className="tabela-cartao-container">
+        
+        <div className="tabela-controlos-topo">
+          <div className="filtros-botoes">
+            {perfil === 'logistica' && !isOperador && (
+              <button
+                type="button"
+                className={`btn-aba btn-aba-aprovacao ${somentePrecisamAprovar ? 'ativo' : ''}`}
+                onClick={() => {
+                  const ativarFiltro = !somentePrecisamAprovar;
+                  setSomentePrecisamAprovar(ativarFiltro);
+                  if (ativarFiltro) setFiltroStatus('Todos');
+                }}
+                aria-pressed={somentePrecisamAprovar}
+                title="Mostrar somente solicitações com aprovação disponível"
+              >
+                <AlertCircle size={15} />
+                Precisam aprovar
+                <span className="contador-filtro-aprovacao">{quantidadePrecisamAprovar}</span>
+              </button>
+            )}
+            {listaFiltros.map((filtro) => (
+              <button key={filtro} className={`btn-aba ${filtroAtivo === filtro ? "ativo" : ""}`} onClick={() => setFiltroAtivo(filtro)}>{filtro}</button>
+            ))}
+          </div>
+          
+          <div style={{ display: 'flex', alignItems: 'stretch', gap: '12px', height: '42px' }}>
+            <div className="pesquisa-wrapper-direita" style={{ height: '100%', width: '350px' }}>
+              <Search className="icone-pesquisa-dir" size={18} />
+              <input 
+                type="text" 
+                placeholder="Buscar por ID, solicitante, WBS..." 
+                value={termoPesquisaInput} 
+                onChange={(e) => setTermoPesquisaInput(e.target.value)} 
+                style={{ height: '100%', boxSizing: 'border-box', margin: 0 }} 
+              />
+            </div>
+
+            <button 
+              onClick={() => setModalFiltroAberto(true)}
+              style={{ 
+                display: 'flex', alignItems: 'center', gap: '8px',
+                padding: '0 16px', borderRadius: '8px', border: '1px solid #cbd5e1', 
+                backgroundColor: '#ffffff', color: '#334155', fontSize: '0.875rem', 
+                fontWeight: '600', cursor: 'pointer', transition: 'background 0.2s',
+                height: '100%', boxSizing: 'border-box'
+              }}
+              onMouseOver={(e) => e.currentTarget.style.backgroundColor = '#f1f5f9'}
+              onMouseOut={(e) => e.currentTarget.style.backgroundColor = '#ffffff'}
+            >
+              <Filter size={18} color="#475569" />
+              Filtros
+              {Object.values(filtrosAvancados).some(v => v !== '') && (
+                <span style={{ width: '8px', height: '8px', backgroundColor: '#3b82f6', borderRadius: '50%' }}></span>
+              )}
+            </button>
+          </div>
+        </div>
+
+        <ScrollDuplo larguraConteudo="1250px">
+          <table className="tabela-solicitacoes" style={{ width: '100%', minWidth: '1250px' }}>
+            <thead>
+              <tr>
+                <th className="col-chevron"></th>
+                <HeaderOrdenavel coluna="tipo" label="TIPO / ID (PS)" />
+                <HeaderOrdenavel coluna="solicitante" label="SOLICITANTE / WBS" />
+                <HeaderOrdenavel coluna="pl" label="Nº DA PL" />
+                
+                <HeaderOrdenavel coluna="dataNecessidadeOriginal" label="DATA NECESSIDADE" />
+                
+                <HeaderOrdenavel coluna="destino" label="DE ➔ PARA" />
+                <HeaderOrdenavel coluna="dataCriacaoISO" label="DATA CRIAÇÃO" />
+                <HeaderOrdenavel coluna="dataEntrega" label="DATA ENTREGA" />
+                <HeaderOrdenavel coluna="statusExibicao" label={`STATUS ${perfil === "logistica" ? "/ AÇÃO" : ""}`} />
+              </tr>
+            </thead>
+            <tbody>
+              {carregando ? (
+                Array.from({ length: 5 }).map((_, i) => (
+                  <tr key={`skeleton-${i}`} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                    <td style={{ padding: '16px' }}><div className="skeleton-box" style={{ width: '20px', height: '20px', borderRadius: '50%' }}></div></td>
+                    <td style={{ padding: '16px' }}>
+                      <div className="skeleton-box" style={{ width: '80px', marginBottom: '8px', height: '16px' }}></div>
+                      <div className="skeleton-box" style={{ width: '120px', height: '14px' }}></div>
+                    </td>
+                    <td style={{ padding: '16px' }}>
+                      <div className="skeleton-box" style={{ width: '100px', marginBottom: '8px', height: '14px' }}></div>
+                      <div className="skeleton-box" style={{ width: '60px', height: '14px' }}></div>
+                    </td>
+                    <td style={{ padding: '16px' }}><div className="skeleton-box" style={{ width: '70px', height: '20px' }}></div></td>
+                    <td style={{ padding: '16px' }}><div className="skeleton-box" style={{ width: '70px', height: '14px' }}></div></td>
+                    <td style={{ padding: '16px' }}>
+                      <div className="skeleton-box" style={{ width: '90px', marginBottom: '8px', height: '20px' }}></div>
+                      <div className="skeleton-box" style={{ width: '90px', height: '20px' }}></div>
+                    </td>
+                    <td style={{ padding: '16px' }}><div className="skeleton-box" style={{ width: '80px', height: '14px' }}></div></td>
+                    <td style={{ padding: '16px' }}><div className="skeleton-box" style={{ width: '80px', height: '14px' }}></div></td>
+                    <td style={{ padding: '16px' }}><div className="skeleton-box" style={{ width: '100px', height: '28px', borderRadius: '999px' }}></div></td>
+                  </tr>
+                ))
+              ) : dadosPaginados.length === 0 ? (
+                <tr><td colSpan="9" style={{ padding: "40px", textAlign: "center", color: "#94a3b8" }}>Nenhuma solicitação encontrada.</td></tr>
+              ) : (
+                dadosPaginados.map((linha, index) => {
+                  const idUnico = `${linha.idOriginal}-${index}`;
+                  const isExpandida = linhaExpandida === idUnico;
+                  const isCrossdocking = linha.tipo === 'Crossdocking';
+                  const situacaoCrossdocking = obterSituacaoCrossdocking(linha, estoque);
+                  const statusBloqueado = isCrossdocking && !situacaoCrossdocking.pronto;
+                  
+                  const isRecusadoOuCancelado = linha.statusExibicao === 'Recusado' || linha.statusExibicao === 'Cancelado' || linha.tipo === 'Cancelado';
+                  
+                  const esconderPL = linha.tipo === 'Nota Fiscal' || linha.tipo === 'Entrada';
+                  
+                  const corTextoForte = isRecusadoOuCancelado ? "#991b1b" : "#1e293b";
+                  const corTextoMedio = isRecusadoOuCancelado ? "#dc2626" : "#475569";
+                  const corTextoFraco = isRecusadoOuCancelado ? "#ef4444" : "#64748b";
+                  const corDestaque = isRecusadoOuCancelado ? "#dc2626" : "#2563eb";
+                  const classeBadgeTipoAtual = isRecusadoOuCancelado ? "badge-tipo-vermelho" : obterClasseBadgeTipo(linha.tipo);
+
+                  return (
+                    <React.Fragment key={idUnico}>
+                      <tr
+                        className={isExpandida ? "tr-expandida" : ""}
+                        style={{
+                          backgroundColor: isRecusadoOuCancelado ? '#fef2f2' : '',
+                          borderBottom: isRecusadoOuCancelado ? '1px solid #fecaca' : '1px solid #f1f5f9',
+                          transition: 'background-color 0.2s'
+                        }}
+                      >
+                        <td className="col-chevron" onClick={() => toggleLinha(idUnico, linha.idOriginal)}>
+                          {carregandoDetalhes === idUnico ? (
+                            <RefreshCw size={18} className="animate-spin" style={{ color: corTextoFraco }} />
+                          ) : (
+                            <ChevronRight size={18} className={isExpandida ? "icone-rotacionado" : "icone-normal"} style={{ color: corTextoFraco }} />
+                          )}
+                        </td>
+                        <td>
+                          <div className="bloco-tipo-id">
+                            <span className={`badge-tipo ${classeBadgeTipoAtual} ${linha.entregaUrgente ? "badge-urgente-critico" : ""}`}>
+                              {linha.entregaUrgente ? <Zap size={13} color="#ef4444" fill="#ef4444" /> : (isRecusadoOuCancelado ? <XCircle size={13} /> : <GitBranch size={13} />)}
+                              {linha.tipo}
+                            </span>
+                            <span style={{ fontSize: "0.875rem", fontWeight: "700", color: corTextoForte, marginTop: "4px", display: "block", fontFamily: "monospace" }}>{linha.id}</span>
+                            
+                            {/* ✨ EXIBE A QUANTIDADE DE LINHAS PARA ROBÓTICA E GENERAL STOCK NA TABELA VISUAL */}
+                            {(linha.tipo === 'Robótica' || linha.tipo === 'General Stock') && linha.qtdMovimentada > 0 && (
+                              <span style={{ fontSize: "0.75rem", fontWeight: "600", color: corTextoMedio, marginTop: "2px", display: "block" }}>
+                                Linhas: {linha.qtdMovimentada}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td>
+                          <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+                            <span style={{ fontSize: "0.75rem", color: corTextoMedio, textTransform: "uppercase", fontWeight: "600" }}>{linha.solicitante}</span>
+                            {linha.wbs && <span style={{ fontSize: "0.75rem", color: corDestaque, fontWeight: "500" }}>{linha.wbs}</span>}
+                          </div>
+                        </td>
+
+                        <td>
+                          {!esconderPL && linha.pl && linha.pl !== "-" && linha.pl !== "—" ? (
+                            <div onClickCapture={async (e) => {
+                              if (!linha.detalhesCompletos) {
+                                e.stopPropagation();
+                                e.preventDefault();
+                                showLoading("Baixando dados completos para o PDF...");
+                                const res = await apiFetch(`/solicitacoes/${linha.idOriginal}/detalhes`);
+                                if (res.sucesso) {
+                                  setDadosTabela(prev => prev.map(s => s.idOriginal === linha.idOriginal ? { ...s, itensRaw: res.dados.itens, anexos: res.dados.anexos, observacoes_logistica: res.dados.observacoes_logistica, detalhesCompletos: true } : s));
+                                  closeAlert();
+                                  showAlert("Dados Transferidos", "Clique novamente no botão de PDF para o gerar com os detalhes completos.", "info");
+                                } else {
+                                  closeAlert();
+                                  showAlert("Erro", "Falha ao preparar os dados do PDF.", "error");
+                                }
+                              }
+                            }}>
+                              <BotaoGerarPDF
+                                linha={{ ...linha, itens: getItensEnriquecidos(linha) }}
+                                nomeFilial={obterNomeFilialDinamico(linha.filial || linha.estoque)}
+                                showAlert={showAlert}
+                                showLoading={showLoading}
+                                closeAlert={closeAlert}
+                              />
+                            </div>
+                          ) : (
+                            <span className="traco-vazio" style={{ color: corTextoFraco }}>—</span>
+                          )}
+                        </td>
+
+                        <td className="texto-data" style={{ color: corTextoForte, fontWeight: '500' }}>
+                          {linha.tipo === 'Material' 
+                            ? (linha.dataNecessidadeFormatada !== "—" ? linha.dataNecessidadeFormatada : <span style={{ color: '#94a3b8' }}>Não informada</span>)
+                            : <span style={{ color: corTextoFraco }}>—</span>
+                          }
+                        </td>
+
+                        <td>
+                          <div style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+                            <span style={{ display: 'inline-block', backgroundColor: isRecusadoOuCancelado ? '#fef2f2' : '#f8fafc', color: corTextoMedio, padding: '4px 8px', borderRadius: '6px', fontSize: '0.75rem', fontWeight: '600', border: `1px solid ${isRecusadoOuCancelado ? '#fca5a5' : '#e2e8f0'}`, whiteSpace: 'nowrap' }}>
+                              De: {obterNomeFilialDinamico(linha.filial || linha.estoque)}
+                            </span>
+
+                            <span style={{ display: 'inline-block', backgroundColor: isRecusadoOuCancelado ? '#fef2f2' : '#eff6ff', color: isRecusadoOuCancelado ? '#dc2626' : '#2563eb', padding: '4px 8px', borderRadius: '6px', fontSize: '0.75rem', fontWeight: '600', border: `1px solid ${isRecusadoOuCancelado ? '#fca5a5' : '#bfdbfe'}`, whiteSpace: 'nowrap' }}>
+                              Para: {linha.destino}
+                            </span>
+                          </div>
+                        </td>
+                        
+                        <td className="texto-data" style={{ color: corTextoFraco }}>{linha.dataSolicitacao}</td>
+                        
+                        <td>
+                          {perfil === "logistica" && !isOperador && !isRecusadoOuCancelado && linha.status !== 'Pendente' ? (
+                            <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                              <input
+                                type="datetime-local"
+                                value={editandoDataId === linha.idOriginal ? dataTemporaria : converterParaInputDateTime(linha.dataEntrega)}
+                                onChange={(e) => {
+                                  if (editandoDataId !== linha.idOriginal) {
+                                    setEditandoDataId(linha.idOriginal);
+                                  }
+                                  setDataTemporaria(e.target.value);
+                                }}
+                                style={{
+                                  padding: '4px 8px', fontSize: '0.75rem', borderRadius: '6px', border: '1px solid #cbd5e1',
+                                  backgroundColor: '#ffffff', color: '#059669', fontWeight: '600', outline: 'none', cursor: 'pointer'
+                                }}
+                                title="Altere a data e hora de entrega"
+                              />
+                              {editandoDataId === linha.idOriginal && (
+                                <>
+                                  <button
+                                    onClick={() => {
+                                      lidarComMudancaDataEntrega(linha.idOriginal, dataTemporaria);
+                                      setEditandoDataId(null);
+                                    }}
+                                    title="Confirmar alteração"
+                                    style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '4px', backgroundColor: '#10b981', color: 'white', border: 'none', borderRadius: '4px', cursor: 'pointer' }}
+                                  >
+                                    <Check size={14} strokeWidth={3} />
+                                  </button>
+                                  <button
+                                    onClick={() => setEditandoDataId(null)}
+                                    title="Cancelar"
+                                    style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '4px', backgroundColor: '#ef4444', color: 'white', border: 'none', borderRadius: '4px', cursor: 'pointer' }}
+                                  >
+                                    <X size={14} strokeWidth={3} />
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          ) : (
+                            <span style={{ color: linha.dataEntrega && linha.dataEntrega !== "-" && linha.dataEntrega !== "—" ? (isRecusadoOuCancelado ? "#dc2626" : "#10b981") : corTextoFraco }}>
+                              {linha.dataEntrega && linha.dataEntrega !== "-" && linha.dataEntrega !== "—" ? linha.dataEntrega : "—"}
+                            </span>
+                          )}
+                        </td>
+
+                        <td>
+                          {perfil === "logistica" && !isOperador ? (
+                            linha.statusExibicao === 'Reintegrado' ? (
+                              <span className="badge-status status-concluido"><CheckCircle2 size={14} /> Resolvido</span>
+                            ) : linha.statusExibicao === 'Cancelado' && linha.tipo !== 'Cancelado' ? (
+                              <span className="badge-status status-cancelado"><AlertCircle size={14} /> Cancelamento Solicitado</span>
+                            ) : linha.status === 'Pendente' ? (
+                              <div style={{ display: 'flex', gap: '6px' }}>
+                                {statusBloqueado ? (
+                                  <div title={situacaoCrossdocking.mensagem} style={{ color: '#d97706', backgroundColor: '#fefce8', border: '1px solid #fde047', padding: '4px 10px', borderRadius: '999px', display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '0.75rem', fontWeight: '600' }}><AlertCircle size={14} /> {situacaoCrossdocking.mensagem.startsWith('Aguardando entrada do Desenho SAP') ? 'Aguardando SAP' : 'Aguardando entrada'}</div>
+                                ) : (
+                                  <button className="btn-aprovar-acao" style={{ backgroundColor: '#10b981', color: '#fff', border: 'none', borderRadius: '999px', padding: '4px 12px', fontSize: '0.75rem', fontWeight: '600', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '6px' }} onClick={(e) => { e.stopPropagation(); lidarComMudancaStatus(linha.idOriginal || linha.id, linha.statusDestinoAprovacao); }}>
+                                    <Check size={14} /> Aprovar
+                                  </button>
+                                )}
+                                
+                                <button style={{ backgroundColor: '#ef4444', color: '#fff', border: 'none', borderRadius: '999px', padding: '4px 12px', fontSize: '0.75rem', fontWeight: '600', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '6px' }} onClick={(e) => { e.stopPropagation(); lidarComMudancaStatus(linha.idOriginal || linha.id, 'Recusado'); }}>
+                                  <X size={14} /> Recusar
+                                </button>
+                              </div>
+                            ) : (
+                              <select className="select-acao" value={linha.status} onChange={(e) => { e.stopPropagation(); lidarComMudancaStatus(linha.idOriginal || linha.id, e.target.value); }} style={{ padding: '4px 10px', border: '1px solid #bfdbfe', borderRadius: '999px', backgroundColor: '#eff6ff', fontSize: '0.75rem', color: '#2563eb', fontWeight: '600', outline: 'none', cursor: 'pointer' }}>
+                                <option value="Pendente" disabled>Pendente</option>
+                                <option value="Em Separação">Em Separação</option>
+                                <option value="Concluído">Concluído</option>
+                                <option value="Cancelado">Cancelado</option>
+                                <option value="Recusado">Recusado</option>
+                              </select>
+                            )
+                          ) : (
+                            renderBadgeStatus(linha.statusExibicao)
+                          )}
+                        </td>
+                      </tr>
+
+                      {isExpandida && linha.detalhesCompletos && (
+                        <tr>
+                          <td colSpan="9" className="td-expandida" style={{ padding: 0 }}>
+                            
+                            {linha.tipo === 'Crossdocking' && (
+                              <div style={{ padding: '24px 32px 12px 32px', backgroundColor: '#f8fafc' }}>
+                                <div style={{
+                                  display: 'flex', alignItems: 'center', gap: '16px',
+                                  backgroundColor: '#eff6ff', border: '1px solid #bfdbfe',
+                                  padding: '16px 24px', borderRadius: '12px', color: '#1e40af',
+                                  boxShadow: '0 4px 6px -1px rgba(37, 99, 235, 0.1)'
+                                }}>
+                                  <div style={{ backgroundColor: '#dbeafe', padding: '12px', borderRadius: '8px' }}>
+                                    <FileText size={28} color="#2563eb" />
+                                  </div>
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                                    <span style={{ fontSize: '0.9rem', fontWeight: '600', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+                                      Nota Fiscal Vinculada ao Crossdocking
+                                    </span>
+                                    <span style={{ fontSize: '0.85rem', color: '#3b82f6' }}>
+                                      Valide se a NF física confere com o registo abaixo antes de aprovar a saída.
+                                    </span>
+                                  </div>
+                                  <div style={{ marginLeft: 'auto' }}>
+                                    <strong style={{ 
+                                      fontSize: '1.5rem', fontFamily: 'monospace', letterSpacing: '0.05em', 
+                                      backgroundColor: '#ffffff', padding: '8px 24px', borderRadius: '8px', 
+                                      border: '2px dashed #3b82f6', color: '#1d4ed8', display: 'inline-block' 
+                                    }}>
+                                      {linha.nfCrossdocking || linha.itensRaw?.[0]?.nf_entrada || 'SEM-NF'}
+                                    </strong>
+                                  </div>
+                                </div>
+                              </div>
+                            )}
+
+                            <DetalhesSolicitacao item={{ ...linha, itens: getItensEnriquecidos(linha) }} perfil={perfil} onDeleteAnexo={!isOperador ? ((anexo) => handleDeletarAnexo(linha.idOriginal, anexo)) : undefined} />
+
+                            {perfil === "logistica" && !isOperador && linha.statusExibicao !== 'Reintegrado' && linha.statusExibicao !== 'Cancelado' && (
+                              <div style={{ padding: "0 32px 24px 32px", backgroundColor: "#f8fafc", display: 'flex', flexDirection: 'column', gap: '24px' }}>
+                                
+                                <div style={{ borderTop: "1px dashed #cbd5e1", paddingTop: "24px" }}>
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '12px' }}>
+                                    <MessageSquare size={18} color="#0f172a" />
+                                    <h4 style={{ margin: 0, fontSize: '1rem', color: '#0f172a' }}>Observações Internas (Logística)</h4>
+                                  </div>
+                                  
+                                  <textarea 
+                                    placeholder="Adicione notas, instruções ou observações internas sobre a separação deste material..."
+                                    value={observacaoTemp}
+                                    onChange={(e) => setObservacaoTemp(e.target.value)}
+                                    style={{ width: '100%', height: '100px', padding: '12px', borderRadius: '8px', border: '1px solid #cbd5e1', fontSize: '0.875rem', resize: 'vertical', fontFamily: 'inherit' }}
+                                  />
+                                  <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '12px' }}>
+                                    <button 
+                                      onClick={() => handleSalvarObservacaoLogistica(linha.idOriginal)} 
+                                      style={{ display: "flex", alignItems: "center", gap: "6px", padding: "8px 16px", backgroundColor: "#0f172a", color: "#fff", border: "none", borderRadius: "8px", fontWeight: "600", cursor: "pointer", fontSize: "0.875rem", transition: 'background-color 0.2s' }}
+                                      onMouseOver={(e) => e.currentTarget.style.backgroundColor = '#1e293b'}
+                                      onMouseOut={(e) => e.currentTarget.style.backgroundColor = '#0f172a'}
+                                    >
+                                      <Check size={14} /> Salvar Observação
+                                    </button>
+                                  </div>
+                                </div>
+
+                                <div style={{ borderTop: "1px dashed #cbd5e1", paddingTop: "24px" }}>
+                                  <GerenciadorAnexos anexos={anexosNovos} setAnexos={setAnexosNovos} titulo="ADICIONAR NOVOS ANEXOS A ESTA SOLICITAÇÃO" />
+                                  {anexosNovos.length > 0 && (
+                                    <div style={{ display: "flex", justifyContent: "flex-end", marginTop: "16px" }}>
+                                      <button onClick={() => handleEnviarAnexosExtras(linha.idOriginal)} disabled={carregando} style={{ display: "flex", alignItems: "center", gap: "8px", padding: "10px 20px", backgroundColor: carregando ? "#94a3b8" : "#2563eb", color: "#fff", border: "none", borderRadius: "8px", fontWeight: "600", cursor: carregando ? "not-allowed" : "pointer" }}><Upload size={16} />{carregando ? "A salvar..." : "Salvar Novos Anexos"}</button>
+                                    </div>
+                                  )}
+                                </div>
+
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      )}
+                    </React.Fragment>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </ScrollDuplo>
+
+        <PaginacaoTabela 
+          paginaAtual={paginaAtual}
+          totalPaginas={totalPaginas}
+          totalRegistrosFiltrados={totalRegistrosFiltrados}
+          indexPrimeiroItem={indexPrimeiroItem}
+          indexUltimoItem={indexUltimoItem}
+          dadosPaginadosLength={dadosPaginados.length}
+          itensPorPagina={itensPorPagina}
+          opcoesItensPorPagina={[10, 25, 50, 100, 200, 500, 1000, 2000]}
+          setItensPorPagina={setItensPorPagina}
+          setPaginaAtual={setPaginaAtual}
+          carregando={carregando}
+        />
+
+      </div>
+
+      <FiltroSolicitacoesModal
+        aberto={modalFiltroAberto}
+        onClose={() => setModalFiltroAberto(false)}
+        dadosTabela={dadosTabela}
+        filtros={filtrosAvancados}
+        setFiltros={setFiltrosAvancados} 
+        onLimpar={handleLimparFiltros}
+      />
+
+    </div>
+  );
+}
