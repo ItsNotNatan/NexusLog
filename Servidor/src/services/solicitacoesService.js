@@ -3,6 +3,7 @@
 // DESCRICAO: Lógica de negócio (Fuso Horário Brasil UTC-3 + Curas Universais)
 // =================================================================
 const db = require('../db');
+const estoqueService = require('./estoqueService');
 
 const LIMITE_CARACTERES = 2000;
 
@@ -56,6 +57,252 @@ const correspondeNFEPedido = (nfEsperada, pedidoEsperado, nfRecebida, pedidoRece
   );
 };
 
+const TIPOS_COM_SAIDA_DE_ESTOQUE = new Set([
+  'Material',
+  'Transferencia WBS',
+  'Transfer. WBS',
+  'Robótica',
+  'General Stock',
+]);
+
+const erroDeRegraEstoque = (mensagem, codigo = 'SALDO_INSUFICIENTE') => {
+  const erro = new Error(mensagem);
+  erro.code = codigo;
+  erro.statusCode = 409;
+  erro.publicMessage = mensagem;
+  return erro;
+};
+
+const carregarEstoqueDaFilial = async (filialId) => db.listar('estoque', {
+  filter: db.f('filial_id = {:filial}', { filial: String(filialId || '') }),
+});
+
+const encontrarEstoqueDoItem = (item, estoqueFilial) => {
+  const estoqueId = limparIdEstoque(item.estoque_id);
+  if (estoqueId) {
+    const porId = estoqueFilial.find((registro) => String(registro.id) === estoqueId);
+    if (porId) return porId;
+  }
+
+  const sap = normalizarIdentificador(item.desenho_sap_manual);
+  const partNumber = normalizarIdentificador(item.part_number_manual);
+  return estoqueFilial.find((registro) => {
+    const sapEstoque = normalizarIdentificador(registro.desenho_sap);
+    const pnEstoque = normalizarIdentificador(registro.part_number);
+    return (sap && sapEstoque === sap) || (partNumber && pnEstoque === partNumber);
+  }) || null;
+};
+
+// Valida em lote para que duas linhas da mesma solicitação não consumam
+// individualmente o mesmo saldo como se fossem materiais independentes.
+const validarItensContraSaldo = async ({
+  filialId,
+  itens,
+  excluirSolicitacaoId = null,
+  considerarSomenteAnterioresA = null,
+  estoqueFilial = null,
+  reservasConhecidas = null,
+}) => {
+  const registrosEstoque = estoqueFilial || await carregarEstoqueDaFilial(filialId);
+  const reservas = reservasConhecidas || await estoqueService.calcularReservasPendentes(
+    registrosEstoque,
+    { excluirSolicitacaoId, considerarSomenteAnterioresA }
+  );
+
+  const quantidadesPorEstoque = new Map();
+  const registrosPorEstoque = new Map();
+
+  for (const item of (itens || [])) {
+    const estoqueFisico = encontrarEstoqueDoItem(item, registrosEstoque);
+    if (!estoqueFisico) {
+      const identificador = item.desenho_sap_manual || item.part_number_manual || 'não identificado';
+      throw erroDeRegraEstoque(
+        `Não foi possível localizar o material ${identificador} no estoque da filial ${filialId}. Atualize a tela e tente novamente.`,
+        'ITEM_NAO_LOCALIZADO'
+      );
+    }
+
+    const quantidade = Number(item.quantidade_solicitada || 0);
+    const estoqueId = String(estoqueFisico.id);
+    quantidadesPorEstoque.set(estoqueId, (quantidadesPorEstoque.get(estoqueId) || 0) + quantidade);
+    registrosPorEstoque.set(estoqueId, estoqueFisico);
+  }
+
+  for (const [estoqueId, quantidadeSolicitada] of quantidadesPorEstoque) {
+    const estoqueFisico = registrosPorEstoque.get(estoqueId);
+    const saldoAtual = Number(estoqueFisico.quantidade_disponivel || 0);
+    const quantidadeReservada = Number(reservas.get(estoqueId) || 0);
+    const saldoLivre = Math.max(0, saldoAtual - quantidadeReservada);
+
+    if (quantidadeSolicitada > saldoLivre) {
+      const identificador = estoqueFisico.desenho_sap || estoqueFisico.part_number || estoqueFisico.descricao || estoqueId;
+      throw erroDeRegraEstoque(
+        `Saldo insuficiente para o material ${identificador}. Saldo físico: ${saldoAtual}; reservado: ${quantidadeReservada}; livre: ${saldoLivre}; solicitado: ${quantidadeSolicitada}.`,
+        'SALDO_INSUFICIENTE'
+      );
+    }
+  }
+
+  return { estoqueFilial: registrosEstoque, reservas };
+};
+
+const validarNovaSolicitacao = async (dadosPrincipais, itensArray) => {
+  if (!TIPOS_COM_SAIDA_DE_ESTOQUE.has(dadosPrincipais.tipo)) return;
+
+  await validarItensContraSaldo({
+    filialId: dadosPrincipais.filial_origem_id,
+    itens: itensArray,
+  });
+};
+
+const validarAprovacaoCrossdocking = async (solicitacao, estoqueFilial, reservas) => {
+  const nfRecord = await db.um('notas_fiscais', db.f('solicitacao_id = {:sid}', { sid: solicitacao.id }));
+  const itensCross = await db.listar('solicitacoes_itens', {
+    filter: db.f('solicitacao_id = {:sid}', { sid: solicitacao.id }),
+  });
+
+  const nfCross =
+    normalizarIdentificador(nfRecord && nfRecord.numero_nf) ||
+    normalizarIdentificador(itensCross[0] && itensCross[0].nf_entrada);
+  const pedidoCross =
+    normalizarIdentificador(solicitacao.documento_compras) ||
+    normalizarIdentificador((itensCross.find((item) => item.documento_compras) || {}).documento_compras);
+
+  if (!nfCross || !pedidoCross) {
+    throw erroDeRegraEstoque(
+      'Não foi possível identificar a Nota Fiscal e o Pedido de Compra do Crossdocking.',
+      'CROSSDOCKING_SEM_IDENTIFICADORES'
+    );
+  }
+
+  const estoqueValido = estoqueFilial.filter((estoque) =>
+    correspondeNFEPedido(nfCross, pedidoCross, estoque.nf_entrada, estoque.documento_compras) &&
+    Number(estoque.quantidade_disponivel || 0) > 0
+  );
+
+  if (estoqueValido.length === 0) {
+    throw erroDeRegraEstoque(
+      `O Crossdocking ainda está aguardando a entrada do material da NF ${nfCross} / Pedido ${pedidoCross}. A aprovação foi bloqueada e o PL não foi gerado.`,
+      'CROSSDOCKING_AGUARDANDO_ENTRADA'
+    );
+  }
+
+  const observacoes = String(solicitacao.observacoes || '');
+  const ehParcial = /sa[íi]da\s+parcial/i.test(observacoes) ||
+    (itensCross.length > 0 && !/sa[íi]da\s+total/i.test(observacoes));
+
+  if (!ehParcial) {
+    // Saída total consome todo o saldo desses registros. Por isso, não pode
+    // passar à frente de uma reserva anterior feita por outra solicitação.
+    const reservasConflitantes = estoqueValido
+      .map((estoque) => ({
+        estoque,
+        reservado: Number(reservas.get(String(estoque.id)) || 0),
+      }))
+      .filter((item) => item.reservado > 0);
+
+    if (reservasConflitantes.length > 0) {
+      const totalReservado = reservasConflitantes.reduce((soma, item) => soma + item.reservado, 0);
+      throw erroDeRegraEstoque(
+        `A Saída Total do Crossdocking não pode ser aprovada porque existem ${totalReservado} unidade(s) reservadas por outras solicitações. Aguarde a conclusão ou o cancelamento dessas reservas.`,
+        'CROSSDOCKING_COM_OUTRAS_RESERVAS'
+      );
+    }
+
+    return { nfCross, pedidoCross, itensCross, estoqueValido, ehParcial: false };
+  }
+
+  if (itensCross.length === 0) {
+    throw erroDeRegraEstoque(
+      'A Saída Parcial não possui itens vinculados. Aguarde a entrada do material para que o sistema identifique os Desenhos SAP.',
+      'CROSSDOCKING_SEM_ITENS_VINCULADOS'
+    );
+  }
+
+  const quantidadesPorEstoque = new Map();
+  const registrosPorEstoque = new Map();
+
+  for (const item of itensCross) {
+    const sap = normalizarIdentificador(item.desenho_sap_manual);
+    if (!sap) {
+      throw erroDeRegraEstoque('Existe um item do Crossdocking sem Desenho SAP válido.', 'CROSSDOCKING_SEM_SAP');
+    }
+
+    const estoqueDoItem = item.estoque_id
+      ? estoqueValido.find((registro) => String(registro.id) === String(item.estoque_id))
+      : null;
+    const estoqueFisico = estoqueDoItem || estoqueValido.find((registro) =>
+      normalizarIdentificador(registro.desenho_sap) === sap
+    );
+
+    if (!estoqueFisico) {
+      throw erroDeRegraEstoque(
+        `O item de Desenho SAP ${sap} ainda não foi recebido/vinculado ao estoque. O Crossdocking continua pendente.`,
+        'CROSSDOCKING_ITEM_AGUARDANDO_ENTRADA'
+      );
+    }
+
+    const estoqueId = String(estoqueFisico.id);
+    quantidadesPorEstoque.set(
+      estoqueId,
+      (quantidadesPorEstoque.get(estoqueId) || 0) + Number(item.quantidade_solicitada || 0)
+    );
+    registrosPorEstoque.set(estoqueId, estoqueFisico);
+  }
+
+  for (const [estoqueId, quantidadeSolicitada] of quantidadesPorEstoque) {
+    const estoqueFisico = registrosPorEstoque.get(estoqueId);
+    const saldoAtual = Number(estoqueFisico.quantidade_disponivel || 0);
+    const reservadoPorOutros = Number(reservas.get(estoqueId) || 0);
+    const saldoLivre = Math.max(0, saldoAtual - reservadoPorOutros);
+
+    if (quantidadeSolicitada > saldoLivre) {
+      const sap = estoqueFisico.desenho_sap || 'não identificado';
+      throw erroDeRegraEstoque(
+        `Não há saldo livre suficiente para aprovar o Crossdocking do Desenho SAP ${sap}. Saldo físico: ${saldoAtual}; reservado por outras solicitações: ${reservadoPorOutros}; livre: ${saldoLivre}; solicitado: ${quantidadeSolicitada}.`,
+        'CROSSDOCKING_SALDO_INSUFICIENTE'
+      );
+    }
+  }
+
+  return { nfCross, pedidoCross, itensCross, estoqueValido, ehParcial: true };
+};
+
+const validarAprovacaoEstoque = async (solicitacao) => {
+  const estoqueFilial = await carregarEstoqueDaFilial(solicitacao.filial_origem_id);
+  const reservas = await estoqueService.calcularReservasPendentes(
+    estoqueFilial,
+    {
+      excluirSolicitacaoId: solicitacao.id,
+      considerarSomenteAnterioresA: solicitacao.created_at,
+    }
+  );
+
+  if (solicitacao.tipo === 'Crossdocking') {
+    return validarAprovacaoCrossdocking(solicitacao, estoqueFilial, reservas);
+  }
+
+  if (TIPOS_COM_SAIDA_DE_ESTOQUE.has(solicitacao.tipo)) {
+    const itens = await db.listar('solicitacoes_itens', {
+      filter: db.f('solicitacao_id = {:sid}', { sid: solicitacao.id }),
+    });
+
+    if (itens.length === 0) {
+      throw erroDeRegraEstoque('A solicitação não possui itens para retirar do estoque.', 'SOLICITACAO_SEM_ITENS');
+    }
+
+    await validarItensContraSaldo({
+      filialId: solicitacao.filial_origem_id,
+      itens,
+      excluirSolicitacaoId: solicitacao.id,
+      estoqueFilial,
+      reservasConhecidas: reservas,
+    });
+  }
+
+  return true;
+};
+
 const solicitacaoParaFront = (r) => ({
   ...r,
   observacoes_logistica: db.txt(r.observacoes_logistica),
@@ -73,10 +320,15 @@ const gerarPS = () => {
   return `PS-${dataAtual}-${numeroAleatorio}`;
 };
 
-const salvarNoBanco = async (dadosPrincipais, itensArray, anexosArray = [], numeroDaNota = null) => {
+const salvarNoBanco = async (dadosPrincipais, itensArray, anexosArray = [], numeroDaNota = null) =>
+  db.emFila(async () => {
   if (!dadosPrincipais.filial_origem_id || dadosPrincipais.filial_origem_id === 'TODOS') {
     throw new Error('Ação bloqueada: Por favor, selecione uma filial física no topo da página.');
   }
+
+  // A validação e a gravação ficam na mesma fila usada pelas aprovações.
+  // Assim duas pessoas não conseguem reservar simultaneamente o mesmo saldo.
+  await validarNovaSolicitacao(dadosPrincipais, itensArray || []);
 
   let solicitacaoCriada = null;
   let psGerado = null;
@@ -134,7 +386,7 @@ const salvarNoBanco = async (dadosPrincipais, itensArray, anexosArray = [], nume
   }
 
   return { id: idGerado, ps: psGerado };
-};
+});
 
 const listarSolicitacoes = async (page = 1, limit = 10, busca = '', tipo = '', filial = '', status = '', resumido = false) => {
   const condicoes = [];
@@ -699,30 +951,30 @@ const criarGeneralStock = async (solicitante, itens, anexos) => {
   return salvarNoBanco(dados, itensDB, anexos);
 };
 
-const criarPackingList = async (solicitacaoId, status) =>
-  db.emFila(async () => {
-    const jaExiste = await db.um(
-      'packing_lists',
-      db.f('solicitacao_id = {:sid}', { sid: solicitacaoId })
-    );
-    if (jaExiste) return null;
+// Chamado somente de dentro de atualizarStatus, que já está protegido
+// pela fila global. Não abrir outra fila aqui para evitar deadlock.
+const criarPackingList = async (solicitacaoId, status) => {
+  const jaExiste = await db.um(
+    'packing_lists',
+    db.f('solicitacao_id = {:sid}', { sid: solicitacaoId })
+  );
+  if (jaExiste) return null;
 
-    const maiores = await db.pagina('packing_lists', 1, 1, {
-      sort: '-numero_pl',
-      fields: 'numero_pl',
-    });
-    const ultima = maiores.items[0];
-
-    const proximoNumero = ultima && ultima.numero_pl ? Number(ultima.numero_pl) + 1 : 1;
-
-    const criada = await db.criar('packing_lists', {
-      numero_pl: proximoNumero,
-      solicitacao_id: solicitacaoId,
-      status,
-    });
-
-    return criada.numero_pl;
+  const maiores = await db.pagina('packing_lists', 1, 1, {
+    sort: '-numero_pl',
+    fields: 'numero_pl',
   });
+  const ultima = maiores.items[0];
+  const proximoNumero = ultima && ultima.numero_pl ? Number(ultima.numero_pl) + 1 : 1;
+
+  const criada = await db.criar('packing_lists', {
+    numero_pl: proximoNumero,
+    solicitacao_id: solicitacaoId,
+    status,
+  });
+
+  return criada.numero_pl;
+};
 
 const acharIdOriginalNoTexto = (observacoes) => {
   if (!observacoes) return null;
@@ -737,7 +989,8 @@ const acharIdOriginalNoTexto = (observacoes) => {
 
 // ===================== PROCESSAMENTO DE STATUS E DEDUÇÃO =====================
 
-const atualizarStatus = async (id, statusRecebido, motivoRecusa, numeroPL) => {
+const atualizarStatus = async (id, statusRecebido, motivoRecusa, numeroPL) =>
+  db.emFila(async () => {
   const solicitacao = await db.porId('solicitacoes', id);
   if (!solicitacao) throw new Error('Solicitação não encontrada.');
 
@@ -752,6 +1005,13 @@ const atualizarStatus = async (id, statusRecebido, motivoRecusa, numeroPL) => {
 
   const atualizacaoPS = { status: statusFinal };
   const foiAprovado = statusFinal === 'Em Separação' || statusFinal === 'Concluído';
+  const acabouDeSerAprovado = solicitacao.status === 'Pendente' && foiAprovado;
+
+  // A aprovação só pode começar depois de confirmar, no servidor, que o saldo
+  // continua livre. Se falhar, nem o status nem o PL são alterados.
+  if (acabouDeSerAprovado) {
+    await validarAprovacaoEstoque(solicitacao);
+  }
 
   if (foiAprovado && !solicitacao.data_aprovacao_pl) {
     const dataAprovacao = new Date();
@@ -772,7 +1032,6 @@ const atualizarStatus = async (id, statusRecebido, motivoRecusa, numeroPL) => {
   await db.atualizar('solicitacoes', id, atualizacaoPS);
 
   let numeroPLGerado = null;
-  const acabouDeSerAprovado = solicitacao.status === 'Pendente' && foiAprovado;
 
   if (!acabouDeSerAprovado && statusFinal === 'Concluído') {
     await db.atualizarOnde(
@@ -1070,9 +1329,11 @@ const atualizarStatus = async (id, statusRecebido, motivoRecusa, numeroPL) => {
           for (const itemPedido of itensCross) {
             const sapCross = normalizarIdentificador(itemPedido.desenho_sap_manual);
 
-            const itemEstoque = estoqueValido.find(e => {
-              return sapCross && normalizarIdentificador(e.desenho_sap) === sapCross;
-            });
+            const itemEstoque = (itemPedido.estoque_id
+              ? estoqueValido.find(e => String(e.id) === String(itemPedido.estoque_id))
+              : null) || estoqueValido.find(e => {
+                return sapCross && normalizarIdentificador(e.desenho_sap) === sapCross;
+              });
 
             if (itemEstoque) {
               const qtdPedida = Number(itemPedido.quantidade_solicitada || 1);
@@ -1101,6 +1362,9 @@ const atualizarStatus = async (id, statusRecebido, motivoRecusa, numeroPL) => {
                 quantidade_disponivel: novoSaldo,
                 status: novoSaldo <= 0 ? 'Zerado' : 'Disponível'
               });
+              // Mantém o objeto local atualizado caso mais de uma linha SAP
+              // desta mesma solicitação aponte para o mesmo registro de estoque.
+              itemEstoque.quantidade_disponivel = novoSaldo;
 
               deduziuAlgo = true;
             }
@@ -1248,7 +1512,7 @@ const atualizarStatus = async (id, statusRecebido, motivoRecusa, numeroPL) => {
     }
   }
   return { sucesso: true, numeroPL: numeroPLGerado };
-};
+});
 
 const extrairIdDocumento = (url) => { const m = String(url).match(/\/api\/arquivos\/([A-Za-z0-9_-]+)/); return m ? m[1] : null; }
 
@@ -1272,7 +1536,8 @@ const deletarAnexo = async (anexoId) => {
   return true;
 };
 
-const reverterItemParaEstoque = async (idItem, qtdDevolver) => {
+const reverterItemParaEstoque = async (idItem, qtdDevolver) =>
+  db.emFila(async () => {
   const itemPedido = await db.porId('solicitacoes_itens', idItem);
   if (!itemPedido) throw new Error('Item não encontrado na solicitação.');
   if (!itemPedido.estoque_id) throw new Error('Este item não possui vínculo direto com uma prateleira de estoque para devolução.');
@@ -1287,7 +1552,7 @@ const reverterItemParaEstoque = async (idItem, qtdDevolver) => {
   else await db.atualizar('solicitacoes_itens', idItem, { quantidade_solicitada: novaQtdPedido });
 
   return true;
-};
+});
 
 const buscarHistoricoItem = async (estoqueId) => {
   const itens = await db.listar('solicitacoes_itens', { filter: db.f('estoque_id = {:eid}', { eid: String(estoqueId) }) });
@@ -1316,11 +1581,13 @@ const atualizarLocalizacao = async (id, dadosLocal) => {
   return true;
 };
 
-const atualizarItensDaSolicitacao = async (solicitacaoId, itens) => {
-  await db.removerOnde('solicitacoes_itens', db.f('solicitacao_id = {:sid}', { sid: solicitacaoId }));
-  if (!itens || itens.length === 0) return true;
+const atualizarItensDaSolicitacao = async (solicitacaoId, itens) =>
+  db.emFila(async () => {
+  const solicitacao = await db.porId('solicitacoes', solicitacaoId);
+  if (!solicitacao) throw new Error('Solicitação não encontrada.');
 
-  const itensDB = itens.map((i) => ({
+  const itensRecebidos = Array.isArray(itens) ? itens : [];
+  const itensDB = itensRecebidos.map((i) => ({
     solicitacao_id: solicitacaoId, estoque_id: limparIdEstoque(i.estoque_id || i.idBD), 
     desenho_sap_manual: i.desenho_sap || i.desenhoSAP || i.desenho_sap_manual || null,
     part_number_manual: i.part_number || i.numPecaFabricante || i.part_number_manual || null,
@@ -1334,9 +1601,21 @@ const atualizarItensDaSolicitacao = async (solicitacaoId, itens) => {
     centro: i.centro || null, deposito: i.deposito || null, alocacao: i.alocacao || null,
   }));
 
-  await db.criarVarios('solicitacoes_itens', itensDB);
+  // Alterações de quantidade em solicitações pendentes também precisam
+  // respeitar as reservas já existentes, desconsiderando a própria PS.
+  if (solicitacao.status === 'Pendente' && TIPOS_COM_SAIDA_DE_ESTOQUE.has(solicitacao.tipo)) {
+    await validarItensContraSaldo({
+      filialId: solicitacao.filial_origem_id,
+      itens: itensDB,
+      excluirSolicitacaoId: solicitacao.id,
+      considerarSomenteAnterioresA: solicitacao.created_at,
+    });
+  }
+
+  await db.removerOnde('solicitacoes_itens', db.f('solicitacao_id = {:sid}', { sid: solicitacaoId }));
+  if (itensDB.length > 0) await db.criarVarios('solicitacoes_itens', itensDB);
   return true;
-};
+});
 
 const listarDemandasPorEstoque = async (estoqueId) => {
   const itens = await db.listar('solicitacoes_itens', { filter: db.f('estoque_id = {:eid}', { eid: String(estoqueId) }) });
