@@ -436,9 +436,11 @@ const listarSolicitacoes = async (page = 1, limit = 10, busca = '', tipo = '', f
   const solicitacoes = resultado.items;
   const ids = solicitacoes.map((s) => s.id);
 
-  const opcoesItens = resumido 
-    ? { fields: 'id,solicitacao_id,quantidade_solicitada,wbs_element,wbsOrigem,wbs_origem,wbs,desenho_sap_manual,fornecedor,nf_entrada' } 
-    : {};
+  // Somente campos existentes na coleção solicitacoes_itens.
+// wbsOrigem, wbs_origem e wbs não pertencem ao esquema desta coleção.
+const opcoesItens = resumido
+  ? { fields: 'id,solicitacao_id,quantidade_solicitada,wbs_element,desenho_sap_manual,fornecedor,nf_entrada' }
+  : {};
   const opcoesAnexos = resumido
     ? { fields: 'id,solicitacao_id' }
     : {};
