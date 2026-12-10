@@ -412,50 +412,26 @@ const listarSolicitacoes = async (page = 1, limit = 10, busca = '', tipo = '', f
     parametros.busca = busca;
   }
 
-  // A tela de Acompanhamento pede resumido=true. Nesse caminho, projetamos
-  // somente os campos que compõem a resposta da tabela, evitando transferir
-  // colunas desnecessárias de cada solicitação.
-  const opcoesSolicitacoes = resumido
-    ? {
-        fields: [
-          'id', 'ps', 'pl', 'nome_solicitante', 'tipo', 'filial_origem_id',
-          'destino', 'wbs_origem', 'wbs_destino', 'data_necessidade',
-          'data_entrega', 'observacoes', 'entrega_urgente', 'status',
-          'data_aprovacao_pl', 'prazo_finalizacao_pl', 'created_at',
-          'updated_at', 'observacoes_logistica', 'documento_compras',
-        ].join(','),
-      }
-    : {};
-
   const resultado = await db.pagina('solicitacoes', page, limit, {
     filter: condicoes.length ? db.f(condicoes.join(' && '), parametros) : '',
     sort: '-created_at',
-    ...opcoesSolicitacoes,
   });
 
   const solicitacoes = resultado.items;
   const ids = solicitacoes.map((s) => s.id);
 
-  // Somente campos existentes na coleção solicitacoes_itens.
-// wbsOrigem, wbs_origem e wbs não pertencem ao esquema desta coleção.
-const opcoesItens = resumido
-  ? { fields: 'id,solicitacao_id,quantidade_solicitada,wbs_element,desenho_sap_manual,fornecedor,nf_entrada' }
-  : {};
-  const opcoesAnexos = resumido
-    ? { fields: 'id,solicitacao_id' }
+  const opcoesItens = resumido 
+    ? { fields: 'id,solicitacao_id,quantidade_solicitada,wbs_element,wbsOrigem,wbs_origem,wbs,desenho_sap_manual,fornecedor,nf_entrada' } 
     : {};
-  const opcoesPackingLists = resumido
-    ? { fields: 'solicitacao_id,numero_pl' }
-    : {};
-  const opcoesNotasFiscais = resumido
-    ? { fields: 'solicitacao_id,numero_nf' }
+  const opcoesAnexos = resumido 
+    ? { fields: 'id,solicitacao_id' } 
     : {};
 
   const [itens, anexos, packingLists, notasFiscais] = await Promise.all([
     db.listarPorIds('solicitacoes_itens', 'solicitacao_id', ids, opcoesItens),
     db.listarPorIds('anexos', 'solicitacao_id', ids, opcoesAnexos),
-    db.listarPorIds('packing_lists', 'solicitacao_id', ids, opcoesPackingLists),
-    db.listarPorIds('notas_fiscais', 'solicitacao_id', ids, opcoesNotasFiscais),
+    db.listarPorIds('packing_lists', 'solicitacao_id', ids),
+    db.listarPorIds('notas_fiscais', 'solicitacao_id', ids),
   ]);
 
   const agrupar = (lista) => {
