@@ -1,12 +1,12 @@
-@echo off
-title NexusLog - Auto-Deploy
+﻿@echo off
+title StockLog - Gerenciador de Servicos
 setlocal enableextensions
 set "BASE=%~dp0"
 set "REPO_URL=https://github.com/ItsNotNatan/NexusLog.git"
 set "APPDIR=%BASE%NexusLog-Sistema"
 
 echo ============================================================
-echo   NexusLog - Inicializador do Auto-Deploy
+echo   StockLog - Inicializador do Auto-Deploy
 echo ============================================================
 echo.
 
@@ -65,6 +65,15 @@ if not exist "%APPDIR%\.git" (
   cd /d "%APPDIR%"
   git fetch origin
   git reset --hard origin/main
+)
+
+echo.
+rem --- Interface grafica local (nao cria portas de rede) ---
+if exist "%BASE%StockLog-ControlCenter.ps1" (
+  echo [..] Abrindo Central de Controle e Monitor de Logs...
+  start "" powershell.exe -NoProfile -STA -WindowStyle Hidden -ExecutionPolicy Bypass -File "%BASE%StockLog-ControlCenter.ps1"
+) else (
+  echo [AVISO] StockLog-ControlCenter.ps1 nao encontrado. O Auto-Deploy seguira no modo console.
 )
 
 echo.
