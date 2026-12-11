@@ -91,13 +91,63 @@ export default function ExportarDados() {
   };
 
   useEffect(() => {
+    // O endpoint limita o tamanho de cada página. Para obter até 2.000
+    // solicitações, usamos quatro consultas de 500, como no Acompanhamento.
+    // Mantemos a resposta completa (sem resumido=true), pois o relatório
+    // utiliza os itens para calcular quantidade de linhas e valor total.
+    const carregarSolicitacoesPaginadas = async () => {
+      const limitePorConsulta = 500;
+      const limiteTotal = 2000;
+      const filtroFilial = estoqueAtual && estoqueAtual !== 'TODOS'
+        ? `&filial=${encodeURIComponent(estoqueAtual)}`
+        : '';
+      const urlBase = `/solicitacoes/listar?limit=${limitePorConsulta}${filtroFilial}`;
+
+      const primeiraResposta = await apiFetch(`${urlBase}&page=1`);
+      if (!primeiraResposta?.sucesso) {
+        throw new Error(primeiraResposta?.erro || 'Falha ao buscar a primeira página de solicitações.');
+      }
+
+      const primeiraPagina = Array.isArray(primeiraResposta.dados)
+        ? primeiraResposta.dados
+        : [];
+      const totalDisponivel = Number(primeiraResposta.total) || primeiraPagina.length;
+      const paginasNecessarias = Math.min(
+        Math.ceil(limiteTotal / limitePorConsulta),
+        Math.ceil(totalDisponivel / limitePorConsulta)
+      );
+
+      if (paginasNecessarias <= 1) {
+        return { ...primeiraResposta, dados: primeiraPagina };
+      }
+
+      const respostasRestantes = await Promise.all(
+        Array.from({ length: paginasNecessarias - 1 }, (_, indice) =>
+          apiFetch(`${urlBase}&page=${indice + 2}`)
+        )
+      );
+
+      const respostaComFalha = respostasRestantes.find((resposta) => !resposta?.sucesso);
+      if (respostaComFalha) {
+        throw new Error(respostaComFalha.erro || 'Uma das páginas de solicitações não pôde ser carregada.');
+      }
+
+      const dadosCombinados = [
+        ...primeiraPagina,
+        ...respostasRestantes.flatMap((resposta) =>
+          Array.isArray(resposta.dados) ? resposta.dados : []
+        ),
+      ].slice(0, limiteTotal);
+
+      return { ...primeiraResposta, dados: dadosCombinados };
+    };
+
     const carregarDadosExportacao = async () => {
       try {
         setCarregando(true);
-        const filtroFilial = estoqueAtual && estoqueAtual !== 'TODOS' ? `&filial=${estoqueAtual}` : '';
-        const resultado = await apiFetch(`/solicitacoes/listar?limit=2000${filtroFilial}`); // Aumentado para 2000
+        const resultado = await carregarSolicitacoesPaginadas();
 
-        if (resultado.sucesso) {
+        if (resultado.sucesso && Array.isArray(resultado.dados)) {
           const dadosFormatados = resultado.dados.map((item) => {
             const dataCriacao = parseDataBackend(item.dataCriacaoISO || item.created_at || item.dataSolicitacao);
             const dataEntregaFisica = parseDataBackend(item.dataEntrega || item.data_entrega);
