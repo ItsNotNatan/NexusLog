@@ -209,6 +209,9 @@ app.get('/api/monitor/metrics', async (req, res) => {
       processamentoApiMs,
       bancoMs,
     },
+    // Metricas acumuladas desde a ultima inicializacao do backend.
+    // O endpoint inteiro ja e restrito a requisicoes locais.
+    bancoConsultas: db.obterMetricasConsultas(),
     uptimeSegundos: Math.floor(process.uptime()),
     erroBanco,
   });
