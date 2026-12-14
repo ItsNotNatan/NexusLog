@@ -10,8 +10,6 @@ const TIPOS_QUE_RESERVAM = [
   'Transferencia WBS',
   'Transfer. WBS',
   'Crossdocking',
-  'Robótica',
-  'General Stock',
 ];
 
 const normalizar = (valor) => String(valor || '').trim().replace(/\s+/g, ' ').toUpperCase();

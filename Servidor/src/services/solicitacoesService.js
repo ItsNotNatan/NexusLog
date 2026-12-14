@@ -57,12 +57,14 @@ const correspondeNFEPedido = (nfEsperada, pedidoEsperado, nfRecebida, pedidoRece
   );
 };
 
+// Somente solicitações que representam retirada física de materiais
+// validam saldo e comprometem reservas do estoque. General Stock e
+// Robótica são solicitações genéricas: seguem para aprovação/PL, mas não
+// movimentam o estoque físico.
 const TIPOS_COM_SAIDA_DE_ESTOQUE = new Set([
   'Material',
   'Transferencia WBS',
   'Transfer. WBS',
-  'Robótica',
-  'General Stock',
 ]);
 
 const erroDeRegraEstoque = (mensagem, codigo = 'SALDO_INSUFICIENTE') => {
@@ -269,6 +271,12 @@ const validarAprovacaoCrossdocking = async (solicitacao, estoqueFilial, reservas
 };
 
 const validarAprovacaoEstoque = async (solicitacao) => {
+  // Crossdocking tem validação própria. Solicitações genéricas (Robótica e
+  // General Stock) não dependem de saldo e não devem consultar o estoque.
+  if (solicitacao.tipo !== 'Crossdocking' && !TIPOS_COM_SAIDA_DE_ESTOQUE.has(solicitacao.tipo)) {
+    return true;
+  }
+
   const estoqueFilial = await carregarEstoqueDaFilial(solicitacao.filial_origem_id);
   const reservas = await estoqueService.calcularReservasPendentes(
     estoqueFilial,
@@ -326,8 +334,8 @@ const salvarNoBanco = async (dadosPrincipais, itensArray, anexosArray = [], nume
     throw new Error('Ação bloqueada: Por favor, selecione uma filial física no topo da página.');
   }
 
-  // A validação e a gravação ficam na mesma fila usada pelas aprovações.
-  // Assim duas pessoas não conseguem reservar simultaneamente o mesmo saldo.
+  // Para tipos com saída física, validação e gravação ficam na mesma fila
+  // usada pelas aprovações, evitando reservas simultâneas do mesmo saldo.
   await validarNovaSolicitacao(dadosPrincipais, itensArray || []);
 
   let solicitacaoCriada = null;
@@ -1383,9 +1391,10 @@ const atualizarStatus = async (id, statusRecebido, motivoRecusa, numeroPL) =>
     }
 
     // =========================================================================
-    // CENÁRIO 3: SAÍDA DE MATERIAL, TRANSFERÊNCIA WBS, ROBÓTICA OU GENERAL STOCK
+    // CENÁRIO 3: SAÍDA DE MATERIAL OU TRANSFERÊNCIA WBS
+    // Robótica e General Stock não movimentam o estoque físico.
     // =========================================================================
-    else if (solicitacao.tipo === 'Material' || solicitacao.tipo === 'Transferencia WBS' || solicitacao.tipo === 'Robótica' || solicitacao.tipo === 'General Stock') {
+    else if (solicitacao.tipo === 'Material' || solicitacao.tipo === 'Transferencia WBS') {
       const itensPedidos = await db.listar('solicitacoes_itens', { filter: db.f('solicitacao_id = {:sid}', { sid: id }) });
 
       for (const item of itensPedidos) {
