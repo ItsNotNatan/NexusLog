@@ -16,6 +16,102 @@
 //     usamos pb.filter() com parametros (o equivalente ao prepared statement).
 // =================================================================
 const { pb, withAuth } = require('./config/pocketbase');
+const { performance } = require('perf_hooks');
+
+// Diagnostico leve de consultas: acumula tempos por colecao/operação em memoria.
+// Nenhum filtro, parametro ou conteudo dos registros e armazenado nos metricas.
+const metricasConsultas = new Map();
+const LIMIAR_CONSULTA_LENTA_MS = (() => {
+  const valor = Number(process.env.DB_SLOW_QUERY_MS || 500);
+  return Number.isFinite(valor) && valor >= 0 ? valor : 500;
+})();
+
+function contarResultado(resultado) {
+  if (Array.isArray(resultado)) return resultado.length;
+  if (resultado && Array.isArray(resultado.items)) return resultado.items.length;
+  return resultado == null ? 0 : 1;
+}
+
+function registrarMetricaConsulta(colecao, operacao, duracaoMs, duracaoComAuthMs, resultado, erro) {
+  const chave = `${colecao}.${operacao}`;
+  const atual = metricasConsultas.get(chave) || {
+    colecao, operacao, chamadas: 0, erros: 0, tempoTotalMs: 0,
+    tempoMaximoMs: 0, ultimaDuracaoMs: 0,
+    tempoTotalComAuthMs: 0, ultimaDuracaoComAuthMs: 0,
+    ultimoResultado: 0, ultimaExecucao: null,
+  };
+
+  const quantidade = contarResultado(resultado);
+  atual.chamadas += 1;
+  if (erro) atual.erros += 1;
+  // tempoTotalMs considera somente a chamada ao PocketBase, sem o custo
+  // eventual de autenticacao/reautenticacao do withAuth.
+  atual.tempoTotalMs += duracaoMs;
+  atual.tempoMaximoMs = Math.max(atual.tempoMaximoMs, duracaoMs);
+  atual.ultimaDuracaoMs = duracaoMs;
+  atual.tempoTotalComAuthMs += duracaoComAuthMs;
+  atual.ultimaDuracaoComAuthMs = duracaoComAuthMs;
+  atual.ultimoResultado = quantidade;
+  atual.ultimaExecucao = new Date().toISOString();
+  metricasConsultas.set(chave, atual);
+
+  if (LIMIAR_CONSULTA_LENTA_MS > 0 && duracaoMs >= LIMIAR_CONSULTA_LENTA_MS) {
+    const estado = erro ? 'FALHOU' : 'LENTA';
+    console.warn(`[DB ${estado}] ${chave} | ${duracaoMs.toFixed(1)} ms | registros=${quantidade}`);
+  }
+}
+
+async function medirConsulta(colecao, operacao, tarefa) {
+  const inicioTotal = performance.now();
+  let duracaoBancoMs = 0;
+  let resultado;
+  let erro = null;
+  try {
+    resultado = await withAuth(async () => {
+      const inicioBanco = performance.now();
+      try {
+        return await tarefa();
+      } finally {
+        duracaoBancoMs += performance.now() - inicioBanco;
+      }
+    });
+    return resultado;
+  } catch (error) {
+    erro = error;
+    throw error;
+  } finally {
+    registrarMetricaConsulta(
+      colecao,
+      operacao,
+      duracaoBancoMs,
+      performance.now() - inicioTotal,
+      resultado,
+      erro
+    );
+  }
+}
+
+function obterMetricasConsultas() {
+  const consultas = [...metricasConsultas.values()]
+    .map((item) => ({
+      ...item,
+      tempoMedioMs: item.chamadas ? Number((item.tempoTotalMs / item.chamadas).toFixed(1)) : 0,
+      tempoTotalMs: Number(item.tempoTotalMs.toFixed(1)),
+      tempoMaximoMs: Number(item.tempoMaximoMs.toFixed(1)),
+      ultimaDuracaoMs: Number(item.ultimaDuracaoMs.toFixed(1)),
+      tempoMedioComAuthMs: item.chamadas ? Number((item.tempoTotalComAuthMs / item.chamadas).toFixed(1)) : 0,
+      tempoTotalComAuthMs: Number(item.tempoTotalComAuthMs.toFixed(1)),
+      ultimaDuracaoComAuthMs: Number(item.ultimaDuracaoComAuthMs.toFixed(1)),
+    }))
+    .sort((a, b) => b.tempoTotalMs - a.tempoTotalMs);
+
+  return {
+    limiarConsultaLentaMs: LIMIAR_CONSULTA_LENTA_MS,
+    totalChamadas: consultas.reduce((total, item) => total + item.chamadas, 0),
+    totalErros: consultas.reduce((total, item) => total + item.erros, 0),
+    consultas,
+  };
+}
 
 // ----------------------------------------------------------------- filtros
 // Monta um filtro seguro. Ex: f('email = {:email}', { email: 'a@b.com' })
@@ -43,33 +139,41 @@ const txt = (valor) => (valor === '' || valor === undefined ? null : valor);
 // --------------------------------------------------------------- consultas
 // Lista tudo que casa com o filtro (o PocketBase pagina sozinho de 500 em 500).
 async function listar(colecao, opcoes = {}) {
-  return withAuth(() => pb.collection(colecao).getFullList({ batch: 500, ...opcoes }));
+  return medirConsulta(colecao, 'listar', () =>
+    pb.collection(colecao).getFullList({ batch: 500, ...opcoes })
+  );
 }
 
 // Uma pagina só, com o total - equivalente ao .range() + { count: 'exact' }.
 async function pagina(colecao, page, porPagina, opcoes = {}) {
-  return withAuth(() => pb.collection(colecao).getList(page, porPagina, opcoes));
+  return medirConsulta(colecao, 'pagina', () =>
+    pb.collection(colecao).getList(page, porPagina, opcoes)
+  );
 }
 
 // Primeiro registro que casa, ou null. Substitui o .single() do Supabase.
 async function um(colecao, filtro, opcoes = {}) {
-  try {
-    return await withAuth(() => pb.collection(colecao).getFirstListItem(filtro, opcoes));
-  } catch (e) {
-    if (e && e.status === 404) return null;
-    throw e;
-  }
+  return medirConsulta(colecao, 'um', async () => {
+    try {
+      return await pb.collection(colecao).getFirstListItem(filtro, opcoes);
+    } catch (e) {
+      if (e && e.status === 404) return null;
+      throw e;
+    }
+  });
 }
 
 // Busca por id, ou null se nao existir.
 async function porId(colecao, id, opcoes = {}) {
   if (!id) return null;
-  try {
-    return await withAuth(() => pb.collection(colecao).getOne(String(id), opcoes));
-  } catch (e) {
-    if (e && e.status === 404) return null;
-    throw e;
-  }
+  return medirConsulta(colecao, 'porId', async () => {
+    try {
+      return await pb.collection(colecao).getOne(String(id), opcoes);
+    } catch (e) {
+      if (e && e.status === 404) return null;
+      throw e;
+    }
+  });
 }
 
 // Equivalente ao "WHERE campo IN (...)" do SQL, que o PocketBase nao tem.
@@ -124,19 +228,29 @@ async function listarPorIds(colecao, campo, ids, opcoes = {}) {
 
   if (blocoAtual.length > 0) blocos.push(blocoAtual);
 
-  // Mantem os lotes sequenciais para nao abrir dezenas de consultas simultaneas
-  // no PocketBase durante o carregamento do Acompanhamento de Solicitacoes.
-  for (const bloco of blocos) {
-    const filtro = montarFiltro(bloco);
+  // Executa dois lotes por vez. Antes, todos os lotes eram consultados
+  // sequencialmente, aumentando a latencia quando uma pagina tinha muitos IDs.
+  // O limite de 2 evita abrir uma quantidade excessiva de requisicoes ao PocketBase.
+  // Promise.all preserva a ordem dos lotes no resultado, e todos os registros
+  // continuam sendo buscados (nao ha reducao de pagina, limite ou dados).
+  const CONCORRENCIA_BLOCOS = 2;
 
-    if (filtro.length > LIMITE_FILTRO) {
-      throw new Error(
-        `Filtro de ${colecao}.${campo} excedeu o limite seguro (${filtro.length} caracteres).`
-      );
-    }
+  for (let inicio = 0; inicio < blocos.length; inicio += CONCORRENCIA_BLOCOS) {
+    const grupo = blocos.slice(inicio, inicio + CONCORRENCIA_BLOCOS);
 
-    const parte = await listar(colecao, { ...opcoes, filter: filtro });
-    encontrados.push(...parte);
+    const partes = await Promise.all(grupo.map(async (bloco) => {
+      const filtro = montarFiltro(bloco);
+
+      if (filtro.length > LIMITE_FILTRO) {
+        throw new Error(
+          `Filtro de ${colecao}.${campo} excedeu o limite seguro (${filtro.length} caracteres).`
+        );
+      }
+
+      return listar(colecao, { ...opcoes, filter: filtro });
+    }));
+
+    for (const parte of partes) encontrados.push(...parte);
   }
 
   return encontrados;
@@ -144,7 +258,7 @@ async function listarPorIds(colecao, campo, ids, opcoes = {}) {
 
 // --------------------------------------------------------------- gravacoes
 async function criar(colecao, dados) {
-  return withAuth(() => pb.collection(colecao).create(dados));
+  return medirConsulta(colecao, 'criar', () => pb.collection(colecao).create(dados));
 }
 
 async function criarVarios(colecao, listaDeDados) {
@@ -154,11 +268,13 @@ async function criarVarios(colecao, listaDeDados) {
 }
 
 async function atualizar(colecao, id, dados) {
-  return withAuth(() => pb.collection(colecao).update(String(id), dados));
+  return medirConsulta(colecao, 'atualizar', () =>
+    pb.collection(colecao).update(String(id), dados)
+  );
 }
 
 async function remover(colecao, id) {
-  return withAuth(() => pb.collection(colecao).delete(String(id)));
+  return medirConsulta(colecao, 'remover', () => pb.collection(colecao).delete(String(id)));
 }
 
 // Apaga tudo que casa com o filtro (o PocketBase nao tem DELETE em lote).
@@ -190,7 +306,7 @@ function emFila(tarefa) {
 module.exports = {
   pb, withAuth, f,
   dt, paraData, txt,
-  listar, pagina, um, porId, listarPorIds,
+  listar, pagina, um, porId, listarPorIds, obterMetricasConsultas,
   criar, criarVarios, atualizar, remover, removerOnde, atualizarOnde,
   emFila,
 };
