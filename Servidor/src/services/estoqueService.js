@@ -22,18 +22,6 @@ const normalizarIdentificador = (valor) => {
   return invalidos.includes(valorNormalizado) ? '' : valorNormalizado;
 };
 
-const correspondeNFEPedido = (nfEsperada, pedidoEsperado, nfRecebida, pedidoRecebido) => {
-  const nfSolicitada = normalizarIdentificador(nfEsperada);
-  const pedidoSolicitado = normalizarIdentificador(pedidoEsperado);
-  const nfEntrada = normalizarIdentificador(nfRecebida);
-  const pedidoEntrada = normalizarIdentificador(pedidoRecebido);
-
-  return Boolean(
-    nfSolicitada && pedidoSolicitado && nfEntrada && pedidoEntrada &&
-    nfSolicitada === nfEntrada && pedidoSolicitado === pedidoEntrada
-  );
-};
-
 // Calcula reservas sobre os registros de estoque recebidos.
 // Além de itens com estoque_id, reconhece Crossdockings ainda sem vínculo:
 // - Saída parcial: NF + Pedido de Compra + Desenho SAP + quantidade.
@@ -52,6 +40,35 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
   const dataReferencia = converterData(considerarSomenteAnterioresA);
 
   if (estoquePorId.size === 0) return reservas;
+
+  // Pre-indexa o estoque para as reservas de Crossdocking.
+  // Antes, cada Crossdocking percorria novamente todos os registros de estoque
+  // para localizar NF + Pedido e, depois, fazia outra filtragem por SAP.
+  // Com 17 mil itens e varias solicitacoes pendentes isso gerava muitas
+  // comparacoes repetidas. Os arrays preservam a ordem original do estoque.
+  const estoquePorNFEPedido = new Map();
+  for (const estoque of estoquePorId.values()) {
+    const filial = String(estoque.filial_id || '');
+    const nf = normalizarIdentificador(estoque.nf_entrada);
+    const pedido = normalizarIdentificador(estoque.documento_compras);
+    if (!nf || !pedido) continue;
+
+    const chave = JSON.stringify([filial, nf, pedido]);
+    let grupo = estoquePorNFEPedido.get(chave);
+    if (!grupo) {
+      grupo = { itens: [], porSAP: new Map() };
+      estoquePorNFEPedido.set(chave, grupo);
+    }
+
+    grupo.itens.push(estoque);
+
+    const sap = normalizarIdentificador(estoque.desenho_sap);
+    if (sap) {
+      const itensSAP = grupo.porSAP.get(sap) || [];
+      itensSAP.push(estoque);
+      grupo.porSAP.set(sap, itensSAP);
+    }
+  }
 
   const parametrosTipos = { status: 'Pendente' };
   const expressaoTipos = TIPOS_QUE_RESERVAM
@@ -163,10 +180,13 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
 
     if (!nfEsperada || !pedidoEsperado) continue;
 
-    const estoqueDaNFEPedido = [...estoquePorId.values()].filter((estoque) =>
-      String(estoque.filial_id || '') === String(solicitacao.filial_origem_id || '') &&
-      correspondeNFEPedido(nfEsperada, pedidoEsperado, estoque.nf_entrada, estoque.documento_compras)
-    );
+    const chaveEstoque = JSON.stringify([
+      String(solicitacao.filial_origem_id || ''),
+      nfEsperada,
+      pedidoEsperado,
+    ]);
+    const grupoEstoque = estoquePorNFEPedido.get(chaveEstoque);
+    const estoqueDaNFEPedido = grupoEstoque ? grupoEstoque.itens : [];
 
     const observacoes = String(solicitacao.observacoes || '');
     const ehParcial = /sa[íi]da\s+parcial/i.test(observacoes) ||
@@ -187,9 +207,9 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
       const sapEsperado = normalizarIdentificador(item.desenho_sap_manual);
       if (!sapEsperado) continue;
 
-      const candidatos = estoqueDaNFEPedido.filter((estoque) =>
-        normalizarIdentificador(estoque.desenho_sap) === sapEsperado
-      );
+      const candidatos = grupoEstoque
+        ? (grupoEstoque.porSAP.get(sapEsperado) || [])
+        : [];
 
       distribuirReserva(candidatos, item.quantidade_solicitada);
     }
@@ -220,6 +240,10 @@ const listarEstoqueGeral = async (filial = '', incluirZerados = false) => {
   const itens = await db.listar('estoque', {
     filter: condicoes.length ? db.f(condicoes.join(' && '), parametros) : '',
     sort: 'part_number',
+    // O PocketBase 0.36.7 aceita ate 1000 registros por pagina.
+    // Mantemos todos os registros, mas reduzimos as requisicoes sequenciais
+    // do getFullList (17.183 registros: 35 paginas de 500 -> 18 de 1000).
+    batch: 1000,
   });
 
   let mapaReservas = new Map();
