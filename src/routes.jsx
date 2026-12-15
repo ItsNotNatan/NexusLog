@@ -29,6 +29,7 @@ const RotaColeta = React.lazy(() => import('./pages/Logistica/RotaColeta/RotaCol
 const VisaoGeralEstoque = React.lazy(() => import('./pages/Logistica/VisaoGeralEstoque/VisaoGeralEstoque'));
 const TransferenciaEstoque = React.lazy(() => import('./pages/Logistica/TransferenciaEstoque/TransferenciaEstoque'));
 const AproveitamentoEstoque = React.lazy(() => import('./pages/Logistica/AproveitamentoEstoque/AproveitamentoEstoque'));
+const TransferenciaWBSLote = React.lazy(() => import('./pages/Logistica/TransferenciaWBSLote/TransferenciaWBSLote'));
 
 // --- CLIENTE ---
 const FazerSolicitacao = React.lazy(() => import('./pages/Cliente/FazerSolicitacao/FazerSolicitacao'));
@@ -109,7 +110,8 @@ export const router = createBrowserRouter([
                 element: <ProtectedRoute allowedRoles={['ADM']} />,
                 children: [
                   { path: 'configuracoes', element: Lazy(Configuracoes) },
-                  { path: 'aproveitamento-estoque', element: Lazy(AproveitamentoEstoque) }
+                  { path: 'aproveitamento-estoque', element: Lazy(AproveitamentoEstoque) },
+                  { path: 'transferencia-wbs-lote', element: Lazy(TransferenciaWBSLote) }
                 ]
               }
             ]
