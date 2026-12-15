@@ -25,6 +25,7 @@ export default function Sidebar({ modulo }) {
     { path: '/logistica/rota-coleta', label: 'Rota de Coleta', icon: <Waypoints size={20} />, roles: ['ADM', 'LIDER'] },
     { path: '/logistica/formatacao-sap', label: 'Formatação SAP', icon: <FileSpreadsheet size={20} />, roles: ['ADM', 'LIDER', 'OPERADOR'] },
     { path: '/logistica/transferencia-estoque', label: 'Transferência de Estoque', icon: <ArrowLeftRight size={20} />, roles: ['ADM', 'LIDER', 'OPERADOR'] },
+    { path: '/logistica/transferencia-wbs-lote', label: 'Transferência WBS em Lote', icon: <FileSpreadsheet size={20} />, roles: ['ADM'] },
     { path: '/logistica/aproveitamento-estoque', label: 'Aproveitamento de Estoque', icon: <PackageCheck size={20} />, roles: ['ADM'] },
     { path: '/logistica/entrada-estoque', label: 'Entrada de Estoque', icon: <PackagePlus size={20} />, roles: ['ADM', 'LIDER', 'OPERADOR'] },
     { path: '/logistica/visao-geral', label: 'Consulta de Estoque', icon: <Boxes size={20} />, roles: ['ADM', 'LIDER', 'OPERADOR'] },
