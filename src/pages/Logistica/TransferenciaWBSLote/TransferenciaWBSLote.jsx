@@ -1,6 +1,5 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useContext, useMemo, useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
-import Select from 'react-select';
 import {
   AlertCircle,
   ArrowLeftRight,
@@ -17,39 +16,14 @@ import {
 } from 'lucide-react';
 import '../TransferenciaEstoque/TransferenciaEstoque.css';
 import './TransferenciaWBSLote.css';
+import { AuthContext } from '../../../contexts/AuthContext';
+import { useAlert } from '../../../contexts/AlertContext';
+import { apiFetch } from '../../../services/api';
 
 const ITENS_POR_PAGINA = 25;
 const TERMOS_CABECALHO = [
   'NUM SAP', 'REFERENCIA', 'DESCRICAO', 'PART NUMBER', 'CENTRO DE CUSTO', 'WBS'
 ];
-
-const estilosSelectWbs = {
-  container: (base) => ({ ...base, width: '100%' }),
-  control: (base, state) => ({
-    ...base,
-    minHeight: 39,
-    height: 39,
-    borderColor: state.isFocused ? '#93c5fd' : '#dbe2ea',
-    borderRadius: 7,
-    boxShadow: state.isFocused ? '0 0 0 3px rgba(59, 130, 246, .1)' : 'none',
-    '&:hover': { borderColor: state.isFocused ? '#93c5fd' : '#cbd5e1' }
-  }),
-  valueContainer: (base) => ({ ...base, height: 37, padding: '0 11px' }),
-  input: (base) => ({ ...base, margin: 0, padding: 0, color: '#334155', fontSize: 12 }),
-  singleValue: (base) => ({ ...base, color: '#334155', fontSize: 12 }),
-  placeholder: (base) => ({ ...base, color: '#a0acba', fontSize: 12 }),
-  indicatorsContainer: (base) => ({ ...base, height: 37 }),
-  clearIndicator: (base) => ({ ...base, padding: 6, color: '#94a3b8' }),
-  dropdownIndicator: (base) => ({ ...base, padding: 6, color: '#64748b' }),
-  menu: (base) => ({ ...base, zIndex: 50, fontSize: 12 }),
-  option: (base, state) => ({
-    ...base,
-    fontSize: 12,
-    color: '#334155',
-    backgroundColor: state.isSelected ? '#dbeafe' : state.isFocused ? '#f1f5f9' : '#fff',
-    cursor: 'pointer'
-  })
-};
 
 const normalizarTexto = (valor) => String(valor ?? '')
   .normalize('NFD')
@@ -135,7 +109,207 @@ const formatarValor = (valor) => {
   return String(valor);
 };
 
+
+const normalizarChave = (valor) => {
+  const texto = normalizarTexto(valor).replace(/\s+/g, ' ');
+  return ['', '-', '—', '--', 'N/A', 'NA', 'N/D'].includes(texto) ? '' : texto;
+};
+
+const encontrarIndiceColuna = (cabecalhos, aliases) => {
+  const termos = aliases.map(normalizarTexto);
+  return cabecalhos.findIndex((cabecalho) => {
+    const titulo = normalizarTexto(cabecalho);
+    return termos.some((termo) => titulo === termo || titulo.includes(termo));
+  });
+};
+
+const valorDaColuna = (linha, indice) => (
+  indice >= 0 ? normalizarChave(linha.valores[indice]) : ''
+);
+
+const valorDoEstoque = (item, campo) => {
+  if (campo === 'fabricante') return item.fabricante || item.fabricante_manual || '';
+  return item[campo] ?? '';
+};
+
+/**
+ * Relaciona cada linha marcada no Excel a um único registro real do estoque.
+ * A quantidade transferida é sempre o saldo livre atual do registro, nunca
+ * a quantidade antiga que eventualmente esteja impressa no Excel.
+ */
+const prepararItensTransferencia = ({
+  linhas,
+  linhasSelecionadas,
+  cabecalhos,
+  estoque,
+  wbsDestino,
+  filialAtual,
+  filiaisGlobais,
+}) => {
+  const colunas = {
+    sap: encontrarIndiceColuna(cabecalhos, ['NUM SAP', 'DESENHO SAP', 'SAP']),
+    partNumber: encontrarIndiceColuna(cabecalhos, ['PART NUMBER', 'NUMERO DA PECA', 'Nº PECA', 'PECA']),
+    referencia: encontrarIndiceColuna(cabecalhos, ['REFERENCIA', 'REFERENCE']),
+    descricao: encontrarIndiceColuna(cabecalhos, ['DESCRICAO', 'DESCRIPTION']),
+    fabricante: encontrarIndiceColuna(cabecalhos, ['FABRICANTE', 'MANUFACTURER']),
+    wbs: encontrarIndiceColuna(cabecalhos, ['CENTRO DE CUSTO - WBS', 'CENTRO DE CUSTO WBS', 'WBS ELEMENT', 'ELEMENTO PEP', 'WBS']),
+    nf: encontrarIndiceColuna(cabecalhos, ['NUM DA NOTA FISCAL', 'NUMERO DA NOTA FISCAL', 'NF DE ENTRADA', 'NOTA FISCAL']),
+    fornecedor: encontrarIndiceColuna(cabecalhos, ['FORNECEDOR']),
+    pedido: encontrarIndiceColuna(cabecalhos, ['PEDIDO DE COMPRA', 'NUMERO DO PEDIDO', 'DOCUMENTO DE COMPRAS', 'CPV']),
+    projeto: encontrarIndiceColuna(cabecalhos, ['NOME CENTRO DE CUSTO', 'NOME DO PROJETO', 'PROJETO']),
+    deposito: encontrarIndiceColuna(cabecalhos, ['DEPOSITO']),
+    alocacao: encontrarIndiceColuna(cabecalhos, ['ALOCACAO']),
+    filial: encontrarIndiceColuna(cabecalhos, ['FILIAL']),
+  };
+
+  if (colunas.wbs < 0) {
+    throw new Error('A planilha não possui uma coluna de WBS de origem reconhecível.');
+  }
+
+  const selecionadas = linhas.filter((linha) => linhasSelecionadas.has(linha.id));
+  const itens = [];
+  const erros = [];
+  const idsUtilizados = new Set();
+  const destinoNormalizado = normalizarChave(wbsDestino);
+  const filialNormalizada = normalizarChave(filialAtual);
+
+  if (!destinoNormalizado) {
+    throw new Error('Informe uma WBS de destino válida.');
+  }
+
+  for (const linha of selecionadas) {
+    const dadosLinha = {
+      sap: valorDaColuna(linha, colunas.sap),
+      partNumber: valorDaColuna(linha, colunas.partNumber),
+      referencia: valorDaColuna(linha, colunas.referencia),
+      descricao: valorDaColuna(linha, colunas.descricao),
+      fabricante: valorDaColuna(linha, colunas.fabricante),
+      wbs: valorDaColuna(linha, colunas.wbs),
+      nf: valorDaColuna(linha, colunas.nf),
+      fornecedor: valorDaColuna(linha, colunas.fornecedor),
+      pedido: valorDaColuna(linha, colunas.pedido),
+      projeto: valorDaColuna(linha, colunas.projeto),
+      deposito: valorDaColuna(linha, colunas.deposito),
+      alocacao: valorDaColuna(linha, colunas.alocacao),
+      filial: valorDaColuna(linha, colunas.filial),
+    };
+
+    const identificador = dadosLinha.sap || dadosLinha.partNumber || dadosLinha.referencia || dadosLinha.descricao || 'material sem identificação';
+    const referenciaLinha = `Linha ${linha.numeroLinhaExcel} (${identificador})`;
+
+    if (!dadosLinha.wbs) {
+      erros.push(`${referenciaLinha}: WBS de origem vazia.`);
+      continue;
+    }
+
+    if (dadosLinha.filial) {
+      const filialEncontrada = (filiaisGlobais || []).find((filial) => {
+        const id = normalizarChave(filial.id);
+        const nome = normalizarChave(filial.nome);
+        return dadosLinha.filial === id || dadosLinha.filial === nome || (id && dadosLinha.filial.startsWith(`${id} `));
+      });
+
+      if (filialEncontrada && String(filialEncontrada.id) !== String(filialAtual)) {
+        erros.push(`${referenciaLinha}: a planilha pertence à filial ${filialEncontrada.id}, mas a filial ativa é ${filialAtual}.`);
+        continue;
+      }
+
+      if (!filialEncontrada && filialNormalizada && !dadosLinha.filial.includes(filialNormalizada)) {
+        erros.push(`${referenciaLinha}: a filial indicada na planilha não corresponde à filial ativa ${filialAtual}.`);
+        continue;
+      }
+    }
+
+    const possuiIdentificador = Boolean(dadosLinha.sap || dadosLinha.partNumber || dadosLinha.referencia);
+    if (!possuiIdentificador && !(dadosLinha.descricao && dadosLinha.fabricante)) {
+      erros.push(`${referenciaLinha}: faltam SAP, Part Number ou Referência para localizar o material com segurança.`);
+      continue;
+    }
+
+    let candidatos = (estoque || []).filter((item) => (
+      normalizarChave(item.wbs) === dadosLinha.wbs
+    ));
+
+    if (dadosLinha.sap) {
+      candidatos = candidatos.filter((item) => normalizarChave(item.desenho_sap) === dadosLinha.sap);
+    }
+    if (dadosLinha.partNumber) {
+      candidatos = candidatos.filter((item) => normalizarChave(item.part_number) === dadosLinha.partNumber);
+    }
+    if (dadosLinha.referencia) {
+      candidatos = candidatos.filter((item) => normalizarChave(item.referencia) === dadosLinha.referencia);
+    }
+
+    if (!possuiIdentificador) {
+      candidatos = candidatos.filter((item) => (
+        normalizarChave(item.descricao) === dadosLinha.descricao
+        && normalizarChave(valorDoEstoque(item, 'fabricante')) === dadosLinha.fabricante
+      ));
+    }
+
+    // Os campos abaixo servem para desempatar linhas com o mesmo SAP/WBS.
+    // Um campo complementar só restringe o resultado quando encontra uma
+    // correspondência; divergências isoladas não substituem a chave principal.
+    const desempates = [
+      ['descricao', 'descricao'],
+      ['fabricante', 'fabricante'],
+      ['nf', 'nf_entrada'],
+      ['fornecedor', 'fornecedor'],
+      ['pedido', 'documento_compras'],
+      ['projeto', 'nome_projeto'],
+      ['deposito', 'deposito'],
+      ['alocacao', 'alocacao'],
+    ];
+
+    for (const [campoPlanilha, campoEstoque] of desempates) {
+      const valor = dadosLinha[campoPlanilha];
+      if (!valor || candidatos.length <= 1) continue;
+      const correspondentes = candidatos.filter((item) => (
+        normalizarChave(valorDoEstoque(item, campoEstoque)) === valor
+      ));
+      if (correspondentes.length > 0) candidatos = correspondentes;
+    }
+
+    if (candidatos.length === 0) {
+      erros.push(`${referenciaLinha}: não foi encontrado um registro correspondente na filial ${filialAtual}, WBS ${dadosLinha.wbs}.`);
+      continue;
+    }
+
+    if (candidatos.length > 1) {
+      erros.push(`${referenciaLinha}: existem ${candidatos.length} registros possíveis; a linha é ambígua e não será transferida.`);
+      continue;
+    }
+
+    const itemEstoque = candidatos[0];
+    if (idsUtilizados.has(String(itemEstoque.id))) {
+      erros.push(`${referenciaLinha}: o mesmo registro de estoque já foi associado a outra linha selecionada.`);
+      continue;
+    }
+
+    if (normalizarChave(itemEstoque.wbs) === destinoNormalizado) {
+      erros.push(`${referenciaLinha}: a WBS de destino é igual à WBS de origem.`);
+      continue;
+    }
+
+    const quantidadeDisponivel = Number(itemEstoque.quantidade_disponivel || 0);
+    const quantidadeReservada = Number(itemEstoque.quantidade_reservada || 0);
+    const saldoLivre = Math.max(0, quantidadeDisponivel - quantidadeReservada);
+
+    if (!Number.isFinite(saldoLivre) || saldoLivre <= 0) {
+      erros.push(`${referenciaLinha}: não possui saldo livre para transferência (disponível ${quantidadeDisponivel}, reservado ${quantidadeReservada}).`);
+      continue;
+    }
+
+    idsUtilizados.add(String(itemEstoque.id));
+    itens.push({ ...itemEstoque, qtdTransferencia: saldoLivre, numeroLinhaExcel: linha.numeroLinhaExcel });
+  }
+
+  return { itens, erros };
+};
+
 export default function TransferenciaWBSLote() {
+  const { estoqueAtual, usuario, filiaisGlobais } = useContext(AuthContext);
+  const { showAlert } = useAlert();
   const inputArquivoRef = useRef(null);
   const workbookRef = useRef(null);
 
@@ -151,6 +325,9 @@ export default function TransferenciaWBSLote() {
   const [projetoDestino, setProjetoDestino] = useState('');
   const [carregandoArquivo, setCarregandoArquivo] = useState(false);
   const [erroArquivo, setErroArquivo] = useState('');
+  const [carregandoEstoque, setCarregandoEstoque] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [itensRevisados, setItensRevisados] = useState([]);
   const [modalRevisaoAberto, setModalRevisaoAberto] = useState(false);
 
   const linhasFiltradas = useMemo(() => {
@@ -163,58 +340,6 @@ export default function TransferenciaWBSLote() {
     ));
   }, [linhas, termoBusca]);
 
-  const opcoesWbsDestino = useMemo(() => {
-    const indiceColunaWbs = cabecalhos.findIndex((cabecalho) => {
-      const titulo = normalizarTexto(cabecalho);
-      return titulo === 'WBS'
-        || titulo === 'WBS ELEMENT'
-        || titulo === 'ELEMENTO PEP'
-        || titulo.startsWith('WBS ');
-    });
-
-    if (indiceColunaWbs < 0) return [];
-
-    // Quando a planilha também possui uma coluna de projeto, ela complementa
-    // o rótulo da opção. O valor armazenado continua sendo somente a WBS.
-    const indiceColunaProjeto = cabecalhos.findIndex((cabecalho) => {
-      const titulo = normalizarTexto(cabecalho);
-      return titulo === 'PROJETO'
-        || titulo === 'NOME DO PROJETO'
-        || titulo === 'DESCRICAO DO PROJETO'
-        || titulo === 'PROJECT'
-        || titulo === 'PROJECT NAME';
-    });
-
-    const wbsUnicas = new Map();
-    linhas.forEach((linha) => {
-      const wbs = String(linha.valores[indiceColunaWbs] ?? '').trim();
-      const chave = normalizarTexto(wbs);
-      if (!wbs || wbs === '-' || wbs === '—' || !chave) return;
-
-      const projeto = indiceColunaProjeto >= 0
-        ? String(linha.valores[indiceColunaProjeto] ?? '').trim()
-        : '';
-      const existente = wbsUnicas.get(chave);
-
-      if (existente) {
-        if (!existente.projeto && projeto) {
-          existente.projeto = projeto;
-          existente.label = `${wbs} — ${projeto}`;
-        }
-        return;
-      }
-
-      wbsUnicas.set(chave, {
-        value: wbs,
-        label: projeto ? `${wbs} — ${projeto}` : wbs,
-        projeto
-      });
-    });
-
-    return Array.from(wbsUnicas.values()).sort((a, b) => (
-      a.label.localeCompare(b.label, 'pt-BR', { numeric: true, sensitivity: 'base' })
-    ));
-  }, [cabecalhos, linhas]);
 
   const totalPaginas = Math.max(1, Math.ceil(linhasFiltradas.length / ITENS_POR_PAGINA));
   const paginaSegura = Math.min(paginaAtual, totalPaginas);
@@ -323,7 +448,156 @@ export default function TransferenciaWBSLote() {
     setErroArquivo('');
   };
 
-  const podeRevisar = linhasSelecionadas.size > 0 && wbsDestino.trim() !== '';
+  const podeRevisar = linhasSelecionadas.size > 0
+    && wbsDestino.trim() !== ''
+    && estoqueAtual
+    && estoqueAtual !== 'TODOS'
+    && !carregandoEstoque
+    && !isSubmitting;
+
+  const buscarEstoqueAtual = async () => {
+    const resposta = await apiFetch(
+      `/estoque/listar?filial=${encodeURIComponent(estoqueAtual)}&rastreabilidade=true`
+    );
+
+    if (!resposta?.sucesso || !Array.isArray(resposta.dados)) {
+      throw new Error(resposta?.erro || 'Não foi possível consultar o estoque atual da filial.');
+    }
+
+    return resposta.dados;
+  };
+
+  const validarLote = (estoque) => prepararItensTransferencia({
+    linhas,
+    linhasSelecionadas,
+    cabecalhos,
+    estoque,
+    wbsDestino: wbsDestino.trim(),
+    filialAtual: estoqueAtual,
+    filiaisGlobais,
+  });
+
+  const exibirErrosDoLote = (erros) => {
+    const detalhes = erros.slice(0, 8).join('\n');
+    const complemento = erros.length > 8 ? `\n... e mais ${erros.length - 8} problema(s).` : '';
+    showAlert(
+      'Não foi possível validar o lote',
+      `${erros.length} linha(s) precisam ser corrigidas. Nenhuma solicitação foi criada.\n\n${detalhes}${complemento}`,
+      'error'
+    );
+  };
+
+  const handleRevisarLote = async () => {
+    if (!estoqueAtual || estoqueAtual === 'TODOS') {
+      showAlert('Filial de origem', 'Selecione uma filial específica no topo do NexusLog antes de continuar.', 'warning');
+      return;
+    }
+    if (!normalizarChave(wbsDestino)) {
+      showAlert('WBS obrigatória', 'Informe uma WBS de destino válida.', 'warning');
+      return;
+    }
+    if (linhasSelecionadas.size === 0) {
+      showAlert('Nenhum material selecionado', 'Selecione ao menos uma linha da planilha.', 'warning');
+      return;
+    }
+
+    setCarregandoEstoque(true);
+    try {
+      const estoque = await buscarEstoqueAtual();
+      const resultado = validarLote(estoque);
+      if (resultado.erros.length > 0) {
+        exibirErrosDoLote(resultado.erros);
+        return;
+      }
+
+      setItensRevisados(resultado.itens);
+      setModalRevisaoAberto(true);
+    } catch (error) {
+      showAlert('Falha ao consultar o estoque', error.message || 'Não foi possível validar os materiais selecionados.', 'error');
+    } finally {
+      setCarregandoEstoque(false);
+    }
+  };
+
+  const handleConfirmarTransferencia = async () => {
+    if (isSubmitting) return;
+    if (!estoqueAtual || estoqueAtual === 'TODOS') {
+      showAlert('Filial de origem', 'Selecione uma filial específica antes de enviar.', 'warning');
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      // Consulta novamente para não enviar quantidades calculadas a partir de
+      // um saldo antigo. O servidor também valida o saldo antes de gravar a PS.
+      const estoque = await buscarEstoqueAtual();
+      const resultado = validarLote(estoque);
+
+      if (resultado.erros.length > 0) {
+        setModalRevisaoAberto(false);
+        setItensRevisados([]);
+        exibirErrosDoLote(resultado.erros);
+        return;
+      }
+
+      const nomeSolicitante = usuario?.nome_completo
+        || usuario?.nome
+        || usuario?.email
+        || 'Logística';
+
+      const payload = {
+        solicitante: {
+          nome: nomeSolicitante,
+          wbs: wbsDestino.trim(),
+          wbs_destino: wbsDestino.trim(),
+          destino: projetoDestino.trim(),
+          filial_origem: estoqueAtual,
+          observacoes: `Transferência WBS em lote. Arquivo: ${arquivoNome}; Aba: ${abaSelecionada}; Linhas selecionadas: ${linhasSelecionadas.size}.`,
+        },
+        itens: resultado.itens.map((item) => ({
+          estoque_id: item.id,
+          desenho_sap: item.desenho_sap || null,
+          part_number: item.part_number || null,
+          fabricante: item.fabricante || item.fabricante_manual || null,
+          materialDescription: item.descricao || null,
+          qtd: item.qtdTransferencia,
+          wbsOrigem: item.wbs || null,
+          alocacao: item.alocacao || null,
+          referencia: item.referencia || null,
+          unidade_medida: item.unidade_medida || null,
+          fornecedor: item.fornecedor || null,
+          nf_entrada: item.nf_entrada || null,
+          documento_compras: item.documento_compras || null,
+          valor_unitario: item.valor_unitario ?? null,
+          centro: item.centro || null,
+          deposito: item.deposito || null,
+        })),
+      };
+
+      const resposta = await apiFetch('/solicitacoes/transferencia', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+
+      if (!resposta?.sucesso && !resposta?.ps) {
+        throw new Error(resposta?.erro || 'O servidor não confirmou a criação da solicitação.');
+      }
+
+      const ps = resposta.ps || resposta.dados?.ps || 'gerada';
+      setModalRevisaoAberto(false);
+      setItensRevisados([]);
+      setLinhasSelecionadas(new Set());
+      showAlert(
+        'Solicitação criada',
+        `A transferência em lote foi registrada para aprovação da logística. PS: ${ps}. O estoque será movimentado somente após a aprovação.`,
+        'success'
+      );
+    } catch (error) {
+      showAlert('Falha ao criar a transferência', error.message || 'Não foi possível enviar a solicitação ao servidor.', 'error');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
 
   return (
     <div className="transf-estoque-wrapper wbs-lote-page">
@@ -332,14 +606,14 @@ export default function TransferenciaWBSLote() {
           <h1>Transferência de WBS em Lote</h1>
           <p>Selecione os materiais da planilha de estoque e informe a WBS do novo projeto.</p>
         </div>
-        <span className="badge-exclusivo wbs-lote-status"><Info size={15} /> Pré-visualização</span>
+        <span className="badge-exclusivo wbs-lote-status"><Info size={15} /> Transferência em lote</span>
       </header>
 
       <div className="wbs-lote-aviso">
         <Info size={19} />
         <div>
           <strong>Preparação do lote</strong>
-          <p>Nesta etapa, o Excel é lido no navegador para permitir a conferência e a seleção dos materiais. Nenhuma WBS do estoque será alterada.</p>
+          <p>O Excel identifica os materiais. O NexusLog confere os registros e o saldo livre atual da filial; a movimentação ocorre somente após a aprovação da solicitação pela logística.</p>
         </div>
       </div>
 
@@ -525,20 +799,14 @@ export default function TransferenciaWBSLote() {
         <div className="wbs-lote-destination-fields">
           <div className="wbs-lote-field">
             <label htmlFor="wbs-lote-destino">WBS de destino <span>*</span></label>
-            <Select
-              inputId="wbs-lote-destino"
-              classNamePrefix="wbs-lote-select"
-              options={opcoesWbsDestino}
-              value={opcoesWbsDestino.find((opcao) => opcao.value === wbsDestino) || null}
-              onChange={(opcao) => setWbsDestino(opcao?.value || '')}
-              placeholder={opcoesWbsDestino.length ? 'Pesquise ou selecione a WBS...' : 'Nenhuma WBS encontrada na planilha'}
-              noOptionsMessage={({ inputValue }) => (
-                inputValue ? 'Nenhuma WBS corresponde à pesquisa.' : 'Nenhuma WBS disponível na planilha.'
-              )}
-              isSearchable
-              isClearable
-              isDisabled={!opcoesWbsDestino.length}
-              styles={estilosSelectWbs}
+            <input
+              id="wbs-lote-destino"
+              type="text"
+              value={wbsDestino}
+              onChange={(evento) => setWbsDestino(evento.target.value)}
+              placeholder="Digite a WBS de destino"
+              maxLength={120}
+              disabled={isSubmitting}
             />
           </div>
           <div className="wbs-lote-field">
@@ -564,35 +832,39 @@ export default function TransferenciaWBSLote() {
           type="button"
           className="wbs-lote-review-button"
           disabled={!podeRevisar}
-          onClick={() => setModalRevisaoAberto(true)}
+          onClick={handleRevisarLote}
         >
-          Revisar lote <ArrowLeftRight size={17} />
+          {carregandoEstoque ? 'Conferindo saldo...' : 'Revisar lote'} <ArrowLeftRight size={17} />
         </button>
       </div>
 
       {modalRevisaoAberto && (
         <div className="wbs-lote-modal-backdrop" role="presentation" onMouseDown={(evento) => {
-          if (evento.target === evento.currentTarget) setModalRevisaoAberto(false);
+          if (!isSubmitting && evento.target === evento.currentTarget) setModalRevisaoAberto(false);
         }}>
           <div className="wbs-lote-modal" role="dialog" aria-modal="true" aria-labelledby="wbs-lote-modal-title">
             <div className="wbs-lote-modal-header">
               <div className="wbs-lote-modal-icon"><Check size={20} /></div>
-              <button type="button" onClick={() => setModalRevisaoAberto(false)} aria-label="Fechar revisão"><X size={20} /></button>
+              <button type="button" onClick={() => !isSubmitting && setModalRevisaoAberto(false)} aria-label="Fechar revisão" disabled={isSubmitting}><X size={20} /></button>
             </div>
             <h2 id="wbs-lote-modal-title">Revisão do lote</h2>
-            <p>Confira os dados antes de avançar para a etapa de integração.</p>
+            <p>Confira os dados antes de criar a solicitação de transferência.</p>
             <div className="wbs-lote-review-details">
               <div><span>Arquivo</span><strong>{arquivoNome || '—'}</strong></div>
               <div><span>Aba</span><strong>{abaSelecionada || '—'}</strong></div>
               <div><span>Materiais selecionados</span><strong>{linhasSelecionadas.size.toLocaleString('pt-BR')}</strong></div>
+              <div><span>Materiais vinculados ao estoque</span><strong>{itensRevisados.length.toLocaleString('pt-BR')}</strong></div>
+              <div><span>Filial de origem</span><strong>{estoqueAtual}</strong></div>
               <div><span>WBS de destino</span><strong>{wbsDestino || '—'}</strong></div>
               <div><span>Projeto de destino</span><strong>{projetoDestino || 'Não informado'}</strong></div>
             </div>
             <div className="wbs-lote-modal-note">
               <Info size={18} />
-              <span>Esta revisão é apenas visual. A confirmação e a gravação da transferência serão conectadas ao backend em uma próxima etapa.</span>
+              <span>Será criada uma PS pendente para aprovação. O lote considera o saldo livre atual de cada material, descontando reservas existentes. Nenhum saldo será movimentado até a aprovação da logística.</span>
             </div>
-            <button type="button" className="wbs-lote-modal-close" onClick={() => setModalRevisaoAberto(false)}>Voltar para a planilha</button>
+            <button type="button" className="wbs-lote-modal-close" onClick={handleConfirmarTransferencia} disabled={isSubmitting}>
+              {isSubmitting ? 'Enviando solicitação...' : 'Confirmar e enviar para aprovação'}
+            </button>
           </div>
         </div>
       )}
