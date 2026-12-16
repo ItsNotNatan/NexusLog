@@ -37,6 +37,14 @@ const formatarDataBrasil = (isoString) => {
 
 const normalizar = (txt) => String(txt || '').trim().replace(/\s+/g, ' ').toUpperCase();
 
+// Lotes WBS geram estoque normal no destino. A expressão alternativa mantém
+// compatibilidade com solicitações em lote criadas pela versão anterior.
+const ehTransferenciaWbsEmLote = (solicitacao) => {
+  const observacoes = String(solicitacao?.observacoes || '');
+  return /\[TRANSFERENCIA_WBS_LOTE\]/i.test(observacoes)
+    || /^\s*transfer[eê]ncia\s+wbs\s+em\s+lote\./i.test(observacoes);
+};
+
 // Identificadores vazios ou usados como placeholder nunca podem gerar um match.
 const normalizarIdentificador = (valor) => {
   const normalizado = normalizar(valor);
@@ -104,6 +112,7 @@ const validarItensContraSaldo = async ({
   considerarSomenteAnterioresA = null,
   estoqueFilial = null,
   reservasConhecidas = null,
+  bloquearTransferidos = false,
 }) => {
   const registrosEstoque = estoqueFilial || await carregarEstoqueDaFilial(filialId);
   const reservas = reservasConhecidas || await estoqueService.calcularReservasPendentes(
@@ -121,6 +130,14 @@ const validarItensContraSaldo = async ({
       throw erroDeRegraEstoque(
         `Não foi possível localizar o material ${identificador} no estoque da filial ${filialId}. Atualize a tela e tente novamente.`,
         'ITEM_NAO_LOCALIZADO'
+      );
+    }
+
+    if (bloquearTransferidos && (estoqueFisico.is_transferencia || estoqueFisico.isTransferencia)) {
+      const identificador = estoqueFisico.desenho_sap || estoqueFisico.part_number || estoqueFisico.descricao || estoqueFisico.id;
+      throw erroDeRegraEstoque(
+        `O material ${identificador} já veio de uma Transferência WBS convencional e não pode ser transferido novamente por esse fluxo.`,
+        'MATERIAL_JA_TRANSFERIDO'
       );
     }
 
@@ -154,6 +171,7 @@ const validarNovaSolicitacao = async (dadosPrincipais, itensArray) => {
   await validarItensContraSaldo({
     filialId: dadosPrincipais.filial_origem_id,
     itens: itensArray,
+    bloquearTransferidos: ['Transferencia WBS', 'Transfer. WBS'].includes(dadosPrincipais.tipo),
   });
 };
 
@@ -305,6 +323,7 @@ const validarAprovacaoEstoque = async (solicitacao) => {
       excluirSolicitacaoId: solicitacao.id,
       estoqueFilial,
       reservasConhecidas: reservas,
+      bloquearTransferidos: ['Transferencia WBS', 'Transfer. WBS'].includes(solicitacao.tipo),
     });
   }
 
@@ -1433,7 +1452,10 @@ const atualizarStatus = async (id, statusRecebido, motivoRecusa, numeroPL) =>
             fabricante: estoqueFisico.fabricante || '', descricao: estoqueFisico.descricao,
             nf_entrada: estoqueFisico.nf_entrada, documento_compras: estoqueFisico.documento_compras,
             quantidade_disponivel: quantidadeRetirada, status: 'Disponível', wbs: solicitacao.wbs_destino,
-            nome_projeto: solicitacao.destino || estoqueFisico.nome_projeto || '', is_transferencia: true,
+            nome_projeto: solicitacao.destino || estoqueFisico.nome_projeto || '',
+            // Transferências em lote entram como estoque normal: sem destaque amarelo
+            // e disponíveis para uma transferência WBS convencional posterior.
+            is_transferencia: !ehTransferenciaWbsEmLote(solicitacao),
             alocacao: estoqueFisico.alocacao || '', fornecedor: estoqueFisico.fornecedor || '',
             referencia: estoqueFisico.referencia || '', unidade_medida: estoqueFisico.unidade_medida || 'Unid',
             emissao_nf: estoqueFisico.emissao_nf || '', receb_nf: estoqueFisico.receb_nf || '',
@@ -1618,6 +1640,7 @@ const atualizarItensDaSolicitacao = async (solicitacaoId, itens) =>
       itens: itensDB,
       excluirSolicitacaoId: solicitacao.id,
       considerarSomenteAnterioresA: solicitacao.created_at,
+      bloquearTransferidos: ['Transferencia WBS', 'Transfer. WBS'].includes(solicitacao.tipo),
     });
   }
 
