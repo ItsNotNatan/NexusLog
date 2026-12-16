@@ -281,6 +281,11 @@ const prepararItensTransferencia = ({
     }
 
     const itemEstoque = candidatos[0];
+    if (itemEstoque.is_transferencia || itemEstoque.isTransferencia) {
+      erros.push(`${referenciaLinha}: este registro veio de uma Transferência WBS convencional e não pode ser transferido novamente por este fluxo.`);
+      continue;
+    }
+
     if (idsUtilizados.has(String(itemEstoque.id))) {
       erros.push(`${referenciaLinha}: o mesmo registro de estoque já foi associado a outra linha selecionada.`);
       continue;
@@ -552,7 +557,7 @@ export default function TransferenciaWBSLote() {
           wbs_destino: wbsDestino.trim(),
           destino: projetoDestino.trim(),
           filial_origem: estoqueAtual,
-          observacoes: `Transferência WBS em lote. Arquivo: ${arquivoNome}; Aba: ${abaSelecionada}; Linhas selecionadas: ${linhasSelecionadas.size}.`,
+          observacoes: `[TRANSFERENCIA_WBS_LOTE] Transferência WBS em lote. Arquivo: ${arquivoNome}; Aba: ${abaSelecionada}; Linhas selecionadas: ${linhasSelecionadas.size}.`,
         },
         itens: resultado.itens.map((item) => ({
           estoque_id: item.id,
