@@ -1433,7 +1433,7 @@ const atualizarStatus = async (id, statusRecebido, motivoRecusa, numeroPL) =>
             fabricante: estoqueFisico.fabricante || '', descricao: estoqueFisico.descricao,
             nf_entrada: estoqueFisico.nf_entrada, documento_compras: estoqueFisico.documento_compras,
             quantidade_disponivel: quantidadeRetirada, status: 'Disponível', wbs: solicitacao.wbs_destino,
-            nome_projeto: estoqueFisico.nome_projeto || '', is_transferencia: true,
+            nome_projeto: solicitacao.destino || estoqueFisico.nome_projeto || '', is_transferencia: true,
             alocacao: estoqueFisico.alocacao || '', fornecedor: estoqueFisico.fornecedor || '',
             referencia: estoqueFisico.referencia || '', unidade_medida: estoqueFisico.unidade_medida || 'Unid',
             emissao_nf: estoqueFisico.emissao_nf || '', receb_nf: estoqueFisico.receb_nf || '',
