@@ -559,7 +559,7 @@
   color: #dc2626;
 }
 
-.wbs-lote-field input {
+.wbs-lote-field > input {
   width: 100%;
   height: 39px;
   box-sizing: border-box;
@@ -573,12 +573,12 @@
   font-size: 12px;
 }
 
-.wbs-lote-field input:focus {
+.wbs-lote-field > input:focus {
   border-color: #93c5fd;
   box-shadow: 0 0 0 3px rgba(59, 130, 246, .1);
 }
 
-.wbs-lote-field input::placeholder {
+.wbs-lote-field > input::placeholder {
   color: #a0acba;
 }
 
@@ -794,3 +794,5 @@
     padding: 18px;
   }
 }
+
+

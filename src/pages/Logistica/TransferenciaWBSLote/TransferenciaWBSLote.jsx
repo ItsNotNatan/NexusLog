@@ -1,5 +1,6 @@
 import React, { useMemo, useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
+import Select from 'react-select';
 import {
   AlertCircle,
   ArrowLeftRight,
@@ -21,6 +22,34 @@ const ITENS_POR_PAGINA = 25;
 const TERMOS_CABECALHO = [
   'NUM SAP', 'REFERENCIA', 'DESCRICAO', 'PART NUMBER', 'CENTRO DE CUSTO', 'WBS'
 ];
+
+const estilosSelectWbs = {
+  container: (base) => ({ ...base, width: '100%' }),
+  control: (base, state) => ({
+    ...base,
+    minHeight: 39,
+    height: 39,
+    borderColor: state.isFocused ? '#93c5fd' : '#dbe2ea',
+    borderRadius: 7,
+    boxShadow: state.isFocused ? '0 0 0 3px rgba(59, 130, 246, .1)' : 'none',
+    '&:hover': { borderColor: state.isFocused ? '#93c5fd' : '#cbd5e1' }
+  }),
+  valueContainer: (base) => ({ ...base, height: 37, padding: '0 11px' }),
+  input: (base) => ({ ...base, margin: 0, padding: 0, color: '#334155', fontSize: 12 }),
+  singleValue: (base) => ({ ...base, color: '#334155', fontSize: 12 }),
+  placeholder: (base) => ({ ...base, color: '#a0acba', fontSize: 12 }),
+  indicatorsContainer: (base) => ({ ...base, height: 37 }),
+  clearIndicator: (base) => ({ ...base, padding: 6, color: '#94a3b8' }),
+  dropdownIndicator: (base) => ({ ...base, padding: 6, color: '#64748b' }),
+  menu: (base) => ({ ...base, zIndex: 50, fontSize: 12 }),
+  option: (base, state) => ({
+    ...base,
+    fontSize: 12,
+    color: '#334155',
+    backgroundColor: state.isSelected ? '#dbeafe' : state.isFocused ? '#f1f5f9' : '#fff',
+    cursor: 'pointer'
+  })
+};
 
 const normalizarTexto = (valor) => String(valor ?? '')
   .normalize('NFD')
@@ -133,6 +162,59 @@ export default function TransferenciaWBSLote() {
       || String(linha.numeroLinhaExcel).includes(termo)
     ));
   }, [linhas, termoBusca]);
+
+  const opcoesWbsDestino = useMemo(() => {
+    const indiceColunaWbs = cabecalhos.findIndex((cabecalho) => {
+      const titulo = normalizarTexto(cabecalho);
+      return titulo === 'WBS'
+        || titulo === 'WBS ELEMENT'
+        || titulo === 'ELEMENTO PEP'
+        || titulo.startsWith('WBS ');
+    });
+
+    if (indiceColunaWbs < 0) return [];
+
+    // Quando a planilha também possui uma coluna de projeto, ela complementa
+    // o rótulo da opção. O valor armazenado continua sendo somente a WBS.
+    const indiceColunaProjeto = cabecalhos.findIndex((cabecalho) => {
+      const titulo = normalizarTexto(cabecalho);
+      return titulo === 'PROJETO'
+        || titulo === 'NOME DO PROJETO'
+        || titulo === 'DESCRICAO DO PROJETO'
+        || titulo === 'PROJECT'
+        || titulo === 'PROJECT NAME';
+    });
+
+    const wbsUnicas = new Map();
+    linhas.forEach((linha) => {
+      const wbs = String(linha.valores[indiceColunaWbs] ?? '').trim();
+      const chave = normalizarTexto(wbs);
+      if (!wbs || wbs === '-' || wbs === '—' || !chave) return;
+
+      const projeto = indiceColunaProjeto >= 0
+        ? String(linha.valores[indiceColunaProjeto] ?? '').trim()
+        : '';
+      const existente = wbsUnicas.get(chave);
+
+      if (existente) {
+        if (!existente.projeto && projeto) {
+          existente.projeto = projeto;
+          existente.label = `${wbs} — ${projeto}`;
+        }
+        return;
+      }
+
+      wbsUnicas.set(chave, {
+        value: wbs,
+        label: projeto ? `${wbs} — ${projeto}` : wbs,
+        projeto
+      });
+    });
+
+    return Array.from(wbsUnicas.values()).sort((a, b) => (
+      a.label.localeCompare(b.label, 'pt-BR', { numeric: true, sensitivity: 'base' })
+    ));
+  }, [cabecalhos, linhas]);
 
   const totalPaginas = Math.max(1, Math.ceil(linhasFiltradas.length / ITENS_POR_PAGINA));
   const paginaSegura = Math.min(paginaAtual, totalPaginas);
@@ -443,13 +525,20 @@ export default function TransferenciaWBSLote() {
         <div className="wbs-lote-destination-fields">
           <div className="wbs-lote-field">
             <label htmlFor="wbs-lote-destino">WBS de destino <span>*</span></label>
-            <input
-              id="wbs-lote-destino"
-              type="text"
-              value={wbsDestino}
-              onChange={(evento) => setWbsDestino(evento.target.value)}
-              placeholder="Ex.: BRBCBBB49"
-              maxLength={120}
+            <Select
+              inputId="wbs-lote-destino"
+              classNamePrefix="wbs-lote-select"
+              options={opcoesWbsDestino}
+              value={opcoesWbsDestino.find((opcao) => opcao.value === wbsDestino) || null}
+              onChange={(opcao) => setWbsDestino(opcao?.value || '')}
+              placeholder={opcoesWbsDestino.length ? 'Pesquise ou selecione a WBS...' : 'Nenhuma WBS encontrada na planilha'}
+              noOptionsMessage={({ inputValue }) => (
+                inputValue ? 'Nenhuma WBS corresponde à pesquisa.' : 'Nenhuma WBS disponível na planilha.'
+              )}
+              isSearchable
+              isClearable
+              isDisabled={!opcoesWbsDestino.length}
+              styles={estilosSelectWbs}
             />
           </div>
           <div className="wbs-lote-field">
@@ -510,3 +599,5 @@ export default function TransferenciaWBSLote() {
     </div>
   );
 }
+
+
