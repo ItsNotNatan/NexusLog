@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 145" role="img" aria-labelledby="title desc">
+  <title id="title">COMAU</title>
+  <desc id="desc">Marca COMAU em azul, com símbolo curvo acima do nome.</desc>
+  <g fill="none" stroke="#0756A1" stroke-linecap="round" stroke-width="8">
+    <path d="M64 8C34 8 13 26 13 54s21 46 51 46"/>
+    <path d="M73 21C52 21 38 33 38 54s14 33 35 33"/>
+    <path d="M83 31C68 31 59 40 59 54s9 23 24 23"/>
+    <path d="M93 40C84 40 80 45 80 54s4 14 13 14"/>
+    <path d="M101 47C97 47 95 50 95 54s2 7 6 7"/>
+  </g>
+  <text x="60" y="132" text-anchor="middle" fill="#0756A1" font-family="Arial, Helvetica, sans-serif" font-size="19" font-weight="400" letter-spacing="1.5">COMAU</text>
+</svg>

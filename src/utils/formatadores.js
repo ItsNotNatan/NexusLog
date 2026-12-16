@@ -1,85 +1,55 @@
-/**
- * Pega num valor (número ou texto) e formata para a moeda brasileira (R$).
- * Exemplo: 1500.5 -> "R$ 1.500,50"
- */
-export const formatarDinheiro = (valor) => {
-  if (valor === null || valor === undefined || valor === '') {
-    return 'R$ 0,00';
+import { Check, CheckCheck, AlertCircle, Circle, Minus } from 'lucide-react'
+
+export function excelToJSDate(value) {
+  if (value === undefined || value === null || value === '') return null
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value
+
+  if (typeof value === 'number' || /^\d+(\.\d+)?$/.test(String(value).trim())) {
+    const serial = Number(value)
+    if (!Number.isFinite(serial) || serial <= 0) return null
+    return new Date(Date.UTC(1899, 11, 30) + Math.round(serial * 86400000))
   }
 
-  let numeroLimpo = valor;
-
-  if (typeof numeroLimpo === 'string') {
-    numeroLimpo = numeroLimpo.replace(/[^\d.,-]/g, '');
-    if (numeroLimpo.includes('.') && numeroLimpo.includes(',')) {
-      numeroLimpo = numeroLimpo.replace(/\./g, '').replace(',', '.');
-    } else if (numeroLimpo.includes(',')) {
-      numeroLimpo = numeroLimpo.replace(',', '.');
-    }
+  const text = String(value).trim()
+  const brDate = text.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})$/)
+  if (brDate) {
+    const [, day, month, year] = brDate
+    return new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)))
   }
 
-  const valorNumerico = parseFloat(numeroLimpo);
+  const parsed = new Date(text)
+  return Number.isNaN(parsed.getTime()) ? null : parsed
+}
 
-  if (isNaN(valorNumerico)) {
-    return 'R$ 0,00';
+export function formatDate(date) {
+  if (!date) return '-'
+  const parsed = date instanceof Date ? date : excelToJSDate(date)
+  if (!parsed || Number.isNaN(parsed.getTime())) return '-'
+  return parsed.toLocaleDateString('pt-BR', { timeZone: 'UTC' })
+}
+
+export function formatCur(value) {
+  if (value === undefined || value === null || value === '' || Number.isNaN(Number(value))) return 'R$ 0,00'
+  return Number(value).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })
+}
+
+export function cleanTr(value) {
+  return String(value || '').replace(/[\u200B-\u200D\uFEFF]/g, '').trim()
+}
+
+export function getTheme(status) {
+  switch (status) {
+    case 'Complete':
+      return { b: 'border-complete', bg: 'bg-complete', Icon: CheckCheck, t: 'Verde escuro: Realizado <= Planejado', c: 'complete' }
+    case 'Complete late':
+      return { b: 'border-complete-late', bg: 'bg-complete-late', Icon: Check, t: 'Verde claro: Realizado > Planejado', c: 'complete-late' }
+    case 'On delayed':
+      return { b: 'border-delayed', bg: 'bg-delayed', Icon: AlertCircle, t: 'Vermelho: Não realizado e Previsto > Planejado', c: 'delayed' }
+    case 'Ongoing':
+      return { b: 'border-ongoing', bg: 'bg-ongoing', Icon: Circle, t: 'Amarelo: Previsto <= Hoje + 7 dias', c: 'ongoing' }
+    default:
+      return { b: '', bg: '', Icon: Minus, t: 'Sem informação suficiente para classificar', c: 'empty' }
   }
+}
 
-  return new Intl.NumberFormat('pt-BR', {
-    style: 'currency',
-    currency: 'BRL',
-  }).format(valorNumerico);
-};
-
-/**
- * Formata o valor em tempo real para moeda (R$) enquanto o utilizador digita.
- */
-export const formatarDinheiroTempoReal = (valorOriginal) => {
-  if (!valorOriginal) return '';
-  const apenasNumeros = valorOriginal.replace(/\D/g, '');
-
-  if (apenasNumeros === '') return '';
-  const valorDecimal = parseInt(apenasNumeros, 10) / 100;
-  return new Intl.NumberFormat('pt-BR', {
-    style: 'currency',
-    currency: 'BRL',
-  }).format(valorDecimal);
-};
-
-// Formata WBS: Força maiúsculas e permite apenas letras, números e hífens
-export const formatarWBS = (valor) => {
-  if (!valor) return '';
-  return String(valor).toUpperCase().replace(/[^A-Z0-9-]/g, '');
-};
-
-// NORMALIZAÇÃO ABSOLUTA: Remove espaços duplos e garante maiúsculas
-export const normalizarString = (txt) => {
-  if (!txt) return '';
-  return String(txt).trim().replace(/\s+/g, ' ').toUpperCase();
-};
-
-/**
- * Extrai apenas a primeira palavra de um texto, mantendo os hífens intactos.
- */
-export const extrairPrimeiraPalavra = (texto) => {
-  if (!texto || typeof texto !== 'string' || texto.trim() === '' || /^[-]+$/.test(texto.trim())) {
-    return '';
-  }
-  // Limpa os espaços, passa para maiúsculas e extrai a primeira palavra cortando pelos espaços
-  return texto.trim().toUpperCase().split(/\s+/)[0];
-};
-
-/**
- * Lógica do Match de Entidades: 
- * Verifica se a primeira palavra da Entidade Procurada (o que o cliente pediu) 
- * é IGUAL à primeira palavra do Fornecedor OU do Fabricante da linha de entrada.
- */
-export const compararEntidade = (nomeProcurado, fornecedorLinha, fabricanteLinha) => {
-  const procurado = extrairPrimeiraPalavra(nomeProcurado);
-  if (!procurado) return false;
-  
-  const forn = extrairPrimeiraPalavra(fornecedorLinha);
-  const fab = extrairPrimeiraPalavra(fabricanteLinha);
-  
-  // Se bateu com o fornecedor OU bateu com o fabricante, o Match é válido.
-  return procurado === forn || procurado === fab;
-};
+export { PenTool, Cpu, ShoppingCart, DollarSign, Wrench, Factory, Truck } from 'lucide-react'
