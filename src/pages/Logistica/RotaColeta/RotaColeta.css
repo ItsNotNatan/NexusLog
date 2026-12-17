@@ -104,6 +104,36 @@
   border-color: #93c5fd;
 }
 
+
+.filtro-tipo-wrapper {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 16px;
+}
+
+.filtro-tipo-wrapper label {
+  color: #64748b;
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.filtro-tipo-select {
+  width: 100%;
+  padding: 10px 12px;
+  background-color: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  color: #334155;
+  font-size: 0.875rem;
+  outline: none;
+  box-sizing: border-box;
+}
+
+.filtro-tipo-select:focus {
+  border-color: #93c5fd;
+}
+
 .selecionar-todos-bar {
   display: flex;
   justify-content: space-between;

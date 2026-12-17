@@ -19,6 +19,7 @@ export default function RotaColeta() {
   const [listaPl, setListaPl] = useState([]);
   const [carregando, setCarregando] = useState(true);
   const [pesquisa, setPesquisa] = useState('');
+  const [filtroTipo, setFiltroTipo] = useState('Todos');
   const [selecionados, setSelecionados] = useState([]);
   const [rotaGerada, setRotaGerada] = useState(false);
 
@@ -29,30 +30,68 @@ export default function RotaColeta() {
         setSelecionados([]);
         setRotaGerada(false);
 
-        const resultado = await apiFetch(`/solicitacoes/listar?status=Em%20Separa%C3%A7%C3%A3o&filial=${estoqueAtual || ''}&limit=100`);
+        setListaPl([]);
 
-        if (resultado.sucesso && resultado.dados) {
-          const dadosPermitidos = resultado.dados.filter(item => 
-            (item.tipo === 'Material' || 
-             item.tipo === 'Transferencia WBS' || 
-             item.tipo === 'Transfer. WBS' || 
-             item.tipo === 'Crossdocking') && 
-            (item.pl && item.pl !== '-' && item.pl !== '—')
+        // A API usa paginação do PocketBase. Buscamos todas as páginas em
+        // lotes pequenos para não ficar limitados aos primeiros 100 registros.
+        const limitePorPagina = 500;
+        const statusFiltro = encodeURIComponent('Em Separação');
+        const filialFiltro = encodeURIComponent(estoqueAtual || '');
+        const urlBase = `/solicitacoes/listar?status=${statusFiltro}&filial=${filialFiltro}&limit=${limitePorPagina}`;
+
+        const primeiraResposta = await apiFetch(`${urlBase}&page=1`);
+        if (!primeiraResposta?.sucesso || !Array.isArray(primeiraResposta.dados)) {
+          throw new Error(primeiraResposta?.erro || 'Falha ao carregar as Packing Lists.');
+        }
+
+        const todasSolicitacoes = [...primeiraResposta.dados];
+        const totalDisponivel = Number(primeiraResposta.total) || todasSolicitacoes.length;
+        const totalPaginas = Math.ceil(totalDisponivel / limitePorPagina);
+        const paginasPorLote = 4;
+
+        for (let paginaInicial = 2; paginaInicial <= totalPaginas; paginaInicial += paginasPorLote) {
+          const paginasDoLote = Array.from(
+            { length: Math.min(paginasPorLote, totalPaginas - paginaInicial + 1) },
+            (_, indice) => paginaInicial + indice
           );
 
-          const plsFormatados = dadosPermitidos.map(item => ({
-            id: item.pl.replace(/\D/g, ''), 
-            idOriginal: item.id,
-            plCompleto: item.pl, 
-            solicitante: item.solicitante || 'Não identificado',
-            wbs: item.wbs || 'WBS-PADRAO',
-            itens: item.itens ? item.itens.length : 0,
-            destino: item.destino || item.filial || 'BR06',
-            itensDetalhados: item.itens || []
-          }));
+          const respostas = await Promise.all(
+            paginasDoLote.map((pagina) => apiFetch(`${urlBase}&page=${pagina}`))
+          );
 
-          setListaPl(plsFormatados);
+          respostas.forEach((resposta) => {
+            if (!resposta?.sucesso || !Array.isArray(resposta.dados)) {
+              throw new Error(resposta?.erro || 'Uma página das Packing Lists não pôde ser carregada.');
+            }
+            todasSolicitacoes.push(...resposta.dados);
+          });
         }
+
+        const tiposPermitidos = new Set([
+          'Material',
+          'Transferencia WBS',
+          'Transfer. WBS',
+          'Crossdocking',
+        ]);
+
+        const dadosPermitidos = todasSolicitacoes.filter((item) =>
+          tiposPermitidos.has(item.tipo) &&
+          item.pl && item.pl !== '-' && item.pl !== '—'
+        );
+
+        const plsFormatados = dadosPermitidos.map((item) => ({
+          id: item.pl.replace(/\D/g, ''),
+          idOriginal: item.id,
+          plCompleto: item.pl,
+          tipo: item.tipo === 'Transfer. WBS' ? 'Transferencia WBS' : item.tipo,
+          solicitante: item.solicitante || 'Não identificado',
+          wbs: item.wbs || 'WBS-PADRAO',
+          itens: item.itens ? item.itens.length : 0,
+          destino: item.destino || item.filial || 'BR06',
+          itensDetalhados: item.itens || [],
+        }));
+
+        setListaPl(plsFormatados);
       } catch (error) {
         console.error("Erro ao carregar PLs:", error.message);
       } finally {
@@ -63,11 +102,16 @@ export default function RotaColeta() {
     carregarPlsAtivos();
   }, [estoqueAtual]);
 
-  const listaFiltrada = listaPl.filter(pl => 
-    pl.plCompleto.toLowerCase().includes(pesquisa.toLowerCase()) || 
-    pl.solicitante.toLowerCase().includes(pesquisa.toLowerCase()) ||
-    pl.wbs.toLowerCase().includes(pesquisa.toLowerCase())
-  );
+  const listaFiltrada = listaPl.filter((pl) => {
+    const termo = pesquisa.trim().toLowerCase();
+    const correspondePesquisa = !termo ||
+      pl.plCompleto.toLowerCase().includes(termo) ||
+      pl.solicitante.toLowerCase().includes(termo) ||
+      pl.wbs.toLowerCase().includes(termo);
+    const correspondeTipo = filtroTipo === 'Todos' || pl.tipo === filtroTipo;
+
+    return correspondePesquisa && correspondeTipo;
+  });
 
   const toggleSelecao = (id) => {
     setRotaGerada(false);
@@ -80,14 +124,22 @@ export default function RotaColeta() {
 
   const toggleSelecionarTodos = () => {
     setRotaGerada(false);
-    if (selecionados.length === listaFiltrada.length && listaFiltrada.length > 0) {
-      setSelecionados([]);
-    } else {
-      setSelecionados(listaFiltrada.map(pl => pl.id));
-    }
+    const idsVisiveis = listaFiltrada.map((pl) => pl.id);
+
+    setSelecionados((atuais) => {
+      const todosVisiveisSelecionados = idsVisiveis.length > 0 &&
+        idsVisiveis.every((id) => atuais.includes(id));
+
+      if (todosVisiveisSelecionados) {
+        return atuais.filter((id) => !idsVisiveis.includes(id));
+      }
+
+      return Array.from(new Set([...atuais, ...idsVisiveis]));
+    });
   };
 
-  const isTodosSelecionados = selecionados.length === listaFiltrada.length && listaFiltrada.length > 0;
+  const isTodosSelecionados = listaFiltrada.length > 0 &&
+    listaFiltrada.every((pl) => selecionados.includes(pl.id));
   const existemSelecionados = selecionados.length > 0;
 
   const plsSelecionadosObjetos = listaPl.filter(pl => selecionados.includes(pl.id));
@@ -288,6 +340,21 @@ export default function RotaColeta() {
               value={pesquisa}
               onChange={(e) => setPesquisa(e.target.value)}
             />
+          </div>
+
+          <div className="filtro-tipo-wrapper">
+            <label htmlFor="filtro-tipo-rota-coleta">Filtrar por tipo</label>
+            <select
+              id="filtro-tipo-rota-coleta"
+              className="filtro-tipo-select"
+              value={filtroTipo}
+              onChange={(e) => setFiltroTipo(e.target.value)}
+            >
+              <option value="Todos">Todos os tipos</option>
+              <option value="Material">Material</option>
+              <option value="Transferencia WBS">Transferência WBS</option>
+              <option value="Crossdocking">Crossdocking</option>
+            </select>
           </div>
 
           <div className="selecionar-todos-bar">
