@@ -255,7 +255,7 @@ export default function RotaColeta() {
           htmlString += `
               <td style="padding: 8px; border-bottom: 1px solid #000000; border-right: 1px solid #000000; vertical-align: middle;">
                 <strong style="font-size: 1rem; font-weight: 800; color: #000000;">${item.desenho_sap_manual || item.desenhoSAP || '-'}</strong><br/>
-                <span style="font-size: 0.75rem; color: #000000; display: block; margin-top: 2px;">PN: ${item.part_number_manual || item.numPecaFabricante || '-'}</span>
+                <span style="font-size: 0.75rem; color: #000000; display: block; margin-top: 2px;">${item.referencia || '-'}</span>
               </td>
               <td style="font-family: monospace, sans-serif; color: #000000; font-weight: 700; font-size: 0.85rem; text-align: center; word-break: break-all; padding: 8px; border-bottom: 1px solid #000000; border-right: 1px solid #000000; vertical-align: middle;">${item.wbs}</td>
               <td style="font-size: 0.85rem; padding: 8px; color: #000000; border-bottom: 1px solid #000000; border-right: 1px solid #000000; vertical-align: middle;">${item.descricao_manual || item.materialDescription || 'Sem descrição'}</td>
@@ -469,7 +469,7 @@ export default function RotaColeta() {
                                 <div className="item-desc-textos">
                                   <strong>{item.desenho_sap_manual || item.desenhoSAP || '-'}</strong>
                                   <span className="item-nome-desc">{item.descricao_manual || item.materialDescription || 'Sem descrição'}</span>
-                                  <span className="item-pn-desc">PN: {item.part_number_manual || item.numPecaFabricante || '-'}</span>
+                                  <span className="item-pn-desc">{item.referencia || '-'}</span>
                                 </div>
                                 <div className="item-qtd-destaque">
                                   <strong>{item.quantidade_solicitada || item.qtdFornecida || item.quantidade || 1}</strong>
