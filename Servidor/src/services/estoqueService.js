@@ -76,8 +76,34 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
     })
     .join(' || ');
 
+  // Quando o estoque carregado possui filiais identificadas, nao precisamos
+  // trazer solicitacoes pendentes de filiais que nao participam deste calculo.
+  // Registros sem filial continuam incluidos para preservar reservas antigas
+  // que estejam vinculadas diretamente por estoque_id.
+  const filiaisEstoque = [...new Set(
+    [...estoquePorId.values()]
+      .map((item) => String(item.filial_id || '').trim())
+      .filter(Boolean)
+  )];
+  const todosEstoquesTemFilial = [...estoquePorId.values()].every(
+    (item) => String(item.filial_id || '').trim() !== ''
+  );
+  let expressaoFiliais = '';
+
+  if (todosEstoquesTemFilial && filiaisEstoque.length > 0) {
+    const condicoesFiliais = ['filial_origem_id = {:filialVazia}'];
+    parametrosTipos.filialVazia = '';
+
+    filiaisEstoque.forEach((filial, indice) => {
+      parametrosTipos[`filial${indice}`] = filial;
+      condicoesFiliais.push(`filial_origem_id = {:filial${indice}}`);
+    });
+
+    expressaoFiliais = ` && (${condicoesFiliais.join(' || ')})`;
+  }
+
   const pendentes = await db.listar('solicitacoes', {
-    filter: db.f(`status = {:status} && (${expressaoTipos})`, parametrosTipos),
+    filter: db.f(`status = {:status} && (${expressaoTipos})${expressaoFiliais}`, parametrosTipos),
     fields: 'id,tipo,filial_origem_id,documento_compras,observacoes,created_at',
     sort: 'created_at',
   });
@@ -97,13 +123,19 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
   if (pendentesFiltradas.length === 0) return reservas;
 
   const idsSolicitacoes = pendentesFiltradas.map((item) => item.id);
+  const idsCrossdockings = pendentesFiltradas
+    .filter((item) => item.tipo === 'Crossdocking')
+    .map((item) => item.id);
+
   const [itensPendentes, notasFiscais] = await Promise.all([
     db.listarPorIds('solicitacoes_itens', 'solicitacao_id', idsSolicitacoes, {
       fields: 'id,solicitacao_id,estoque_id,quantidade_solicitada,desenho_sap_manual,nf_entrada,documento_compras',
     }),
-    db.listarPorIds('notas_fiscais', 'solicitacao_id', idsSolicitacoes, {
-      fields: 'solicitacao_id,numero_nf',
-    }),
+    idsCrossdockings.length > 0
+      ? db.listarPorIds('notas_fiscais', 'solicitacao_id', idsCrossdockings, {
+          fields: 'solicitacao_id,numero_nf',
+        })
+      : Promise.resolve([]),
   ]);
 
   const itensPorSolicitacao = new Map();
@@ -224,39 +256,56 @@ const paraFront = (r) => ({
   updated_at: db.dt(r.updated_at),
 });
 
+// Evita que varias telas solicitem exatamente a mesma listagem pesada ao
+// mesmo tempo. Nao ha cache persistente: depois que a resposta termina, a
+// proxima chamada consulta o banco novamente e recebe os dados mais recentes.
+const listagensEstoqueEmAndamento = new Map();
+
 const listarEstoqueGeral = async (filial = '', incluirZerados = false) => {
-  const condicoes = [];
-  const parametros = {};
+  const filialChave = filial === '' || filial == null ? 'TODOS' : String(filial);
+  const chave = `${filialChave}|${incluirZerados ? 'todos' : 'com-saldo'}`;
+  const existente = listagensEstoqueEmAndamento.get(chave);
+  if (existente) return existente;
 
-  if (!incluirZerados) condicoes.push('quantidade_disponivel > 0');
+  const requisicao = (async () => {
+    const condicoes = [];
+    const parametros = {};
 
-  if (filial && filial !== 'TODOS') {
-    condicoes.push('filial_id = {:filial}');
-    parametros.filial = String(filial);
-  }
+    if (!incluirZerados) condicoes.push('quantidade_disponivel > 0');
 
-  const itens = await db.listar('estoque', {
-    filter: condicoes.length ? db.f(condicoes.join(' && '), parametros) : '',
-    sort: 'part_number',
-    // O PocketBase 0.36.7 aceita ate 1000 registros por pagina.
-    // Mantemos todos os registros, mas reduzimos as requisicoes sequenciais
-    // do getFullList (17.183 registros: 35 paginas de 500 -> 18 de 1000).
-    batch: 1000,
-  });
+    if (filial && filial !== 'TODOS') {
+      condicoes.push('filial_id = {:filial}');
+      parametros.filial = String(filial);
+    }
 
-  let mapaReservas = new Map();
+    const itens = await db.listarPaginadoConcorrente('estoque', {
+      filter: condicoes.length ? db.f(condicoes.join(' && '), parametros) : '',
+      sort: 'part_number',
+    }, 1000, 3);
+
+    let mapaReservas = new Map();
+    try {
+      mapaReservas = await calcularReservasPendentes(itens);
+    } catch (erro) {
+      // Em caso de falha de consulta, nao mascaramos o erro no log.
+      // O frontend ainda recebe os itens, como no comportamento anterior.
+      console.error('[Erro ao calcular reservas do estoque]:', erro.message);
+    }
+
+    return itens.map((item) => ({
+      ...paraFront(item),
+      quantidade_reservada: mapaReservas.get(String(item.id)) || 0,
+    }));
+  })();
+
+  listagensEstoqueEmAndamento.set(chave, requisicao);
   try {
-    mapaReservas = await calcularReservasPendentes(itens);
-  } catch (erro) {
-    // Em caso de falha de consulta, nao mascaramos o erro no log.
-    // O frontend ainda recebe os itens, como no comportamento anterior.
-    console.error('[Erro ao calcular reservas do estoque]:', erro.message);
+    return await requisicao;
+  } finally {
+    if (listagensEstoqueEmAndamento.get(chave) === requisicao) {
+      listagensEstoqueEmAndamento.delete(chave);
+    }
   }
-
-  return itens.map((item) => ({
-    ...paraFront(item),
-    quantidade_reservada: mapaReservas.get(String(item.id)) || 0,
-  }));
 };
 
 // Atualiza o item e regista cada campo alterado no historico.
