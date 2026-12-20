@@ -144,6 +144,39 @@ async function listar(colecao, opcoes = {}) {
   );
 }
 
+// Lista colecoes grandes por paginas com concorrencia limitada.
+// O getFullList do SDK percorre as paginas sequencialmente; para telas que
+// precisam do estoque completo isso aumenta muito a latencia. Aqui buscamos
+// a primeira pagina para conhecer o total e depois processamos pequenos lotes
+// paralelos, preservando filtros, ordenacao e todos os registros.
+async function listarPaginadoConcorrente(colecao, opcoes = {}, porPagina = 1000, concorrencia = 3) {
+  const limitePagina = Math.max(1, Math.min(1000, Number(porPagina) || 1000));
+  const limiteConcorrencia = Math.max(1, Math.min(4, Number(concorrencia) || 3));
+
+  return medirConsulta(colecao, 'listar', async () => {
+    const collection = pb.collection(colecao);
+    const primeiraPagina = await collection.getList(1, limitePagina, opcoes);
+    const totalPaginas = Math.max(1, Number(primeiraPagina.totalPages) || 1);
+    const registros = [...(primeiraPagina.items || [])];
+
+    for (let primeira = 2; primeira <= totalPaginas; primeira += limiteConcorrencia) {
+      const paginas = [];
+      const ultima = Math.min(totalPaginas, primeira + limiteConcorrencia - 1);
+
+      for (let numero = primeira; numero <= ultima; numero += 1) {
+        paginas.push(collection.getList(numero, limitePagina, opcoes));
+      }
+
+      const resultados = await Promise.all(paginas);
+      for (const resultado of resultados) {
+        registros.push(...(resultado.items || []));
+      }
+    }
+
+    return registros;
+  });
+}
+
 // Uma pagina só, com o total - equivalente ao .range() + { count: 'exact' }.
 async function pagina(colecao, page, porPagina, opcoes = {}) {
   return medirConsulta(colecao, 'pagina', () =>
@@ -183,7 +216,7 @@ async function listarPorIds(colecao, campo, ids, opcoes = {}) {
   const unicos = [...new Set((ids || []).filter(Boolean).map(String))];
   if (unicos.length === 0) return [];
 
-  const LIMITE_FILTRO = 2500; // margem abaixo do limite de 3500 do PocketBase
+  const LIMITE_FILTRO = 3200; // usa melhor o limite de 3500, mantendo margem de seguranca
   const LIMITE_EXPRESSOES = 100; // PocketBase permite ate 200 expressoes
   const encontrados = [];
 
@@ -247,7 +280,7 @@ async function listarPorIds(colecao, campo, ids, opcoes = {}) {
         );
       }
 
-      return listar(colecao, { ...opcoes, filter: filtro });
+      return listar(colecao, { batch: 1000, ...opcoes, filter: filtro });
     }));
 
     for (const parte of partes) encontrados.push(...parte);
@@ -306,7 +339,7 @@ function emFila(tarefa) {
 module.exports = {
   pb, withAuth, f,
   dt, paraData, txt,
-  listar, pagina, um, porId, listarPorIds, obterMetricasConsultas,
+  listar, listarPaginadoConcorrente, pagina, um, porId, listarPorIds, obterMetricasConsultas,
   criar, criarVarios, atualizar, remover, removerOnde, atualizarOnde,
   emFila,
 };
