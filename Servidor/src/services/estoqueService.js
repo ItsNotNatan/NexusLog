@@ -256,6 +256,43 @@ const paraFront = (r) => ({
   updated_at: db.dt(r.updated_at),
 });
 
+// Pagina o estoque sem depender de uma funcao nova exportada por db.js.
+// db.pagina ja existe nas versoes anteriores do projeto e mantem a medicao
+// individual de cada requisicao. Assim, o service continua compativel caso
+// apenas este arquivo seja substituido durante uma atualizacao.
+async function listarEstoquePaginado(colecao, opcoes = {}, porPagina = 1000, concorrencia = 3) {
+  const limite = Math.max(1, Math.min(1000, Number(porPagina) || 1000));
+  const paralelismo = Math.max(1, Math.min(3, Number(concorrencia) || 3));
+
+  // Compatibilidade com uma instalacao que ja tenha a funcao auxiliar no db.
+  if (typeof db.listarPaginadoConcorrente === 'function') {
+    return db.listarPaginadoConcorrente(colecao, opcoes, limite, paralelismo);
+  }
+
+  if (typeof db.pagina !== 'function') {
+    // Fallback final: a listagem antiga continua funcionando, sem bloquear
+    // a pagina de estoque por falta do helper de paginacao.
+    return db.listar(colecao, { ...opcoes, batch: limite });
+  }
+
+  const primeiraPagina = await db.pagina(colecao, 1, limite, opcoes);
+  const totalPaginas = Math.max(1, Number(primeiraPagina.totalPages) || 1);
+  const registros = [...(primeiraPagina.items || [])];
+
+  for (let inicio = 2; inicio <= totalPaginas; inicio += paralelismo) {
+    const fim = Math.min(totalPaginas, inicio + paralelismo - 1);
+    const paginas = [];
+    for (let numero = inicio; numero <= fim; numero += 1) {
+      paginas.push(db.pagina(colecao, numero, limite, opcoes));
+    }
+
+    const resultados = await Promise.all(paginas);
+    for (const resultado of resultados) registros.push(...(resultado.items || []));
+  }
+
+  return registros;
+}
+
 // Evita que varias telas solicitem exatamente a mesma listagem pesada ao
 // mesmo tempo. Nao ha cache persistente: depois que a resposta termina, a
 // proxima chamada consulta o banco novamente e recebe os dados mais recentes.
@@ -278,7 +315,7 @@ const listarEstoqueGeral = async (filial = '', incluirZerados = false) => {
       parametros.filial = String(filial);
     }
 
-    const itens = await db.listarPaginadoConcorrente('estoque', {
+    const itens = await listarEstoquePaginado('estoque', {
       filter: condicoes.length ? db.f(condicoes.join(' && '), parametros) : '',
       sort: 'part_number',
     }, 1000, 3);
