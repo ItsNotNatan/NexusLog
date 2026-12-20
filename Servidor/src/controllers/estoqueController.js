@@ -3,7 +3,8 @@ const service = require('../services/estoqueService');
 
 const listar = async (req, res) => {
   try {
-    const filial = req.query.filial || '';
+    // Aceita os dois nomes usados pelas telas existentes.
+    const filial = req.query.filial || req.query.filial_id || '';
     const incluirZerados = req.query.rastreabilidade === 'true';
     const dados = await service.listarEstoqueGeral(filial, incluirZerados);
     res.status(200).json({ sucesso: true, dados });
