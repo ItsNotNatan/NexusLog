@@ -592,11 +592,74 @@ function ensureSuperuser() {
   ok(`superuser do banco: ${email}`);
 }
 
+function validarAutenticacaoPocketBase(cb) {
+  const env = readEnv();
+  const identidade = env.PB_ADMIN_EMAIL || 'admin@nexuslog.local';
+  const senha = env.PB_ADMIN_PASSWORD || 'ChangeMe_NexusLog_2026';
+  const corpo = JSON.stringify({ identity: identidade, password: senha });
+  let finalizado = false;
+
+  const requisicao = http.request({
+    hostname: '127.0.0.1',
+    port: PB_PORT,
+    path: '/api/collections/_superusers/auth-with-password',
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Content-Length': Buffer.byteLength(corpo),
+    },
+  }, (resposta) => {
+    let dados = '';
+    resposta.setEncoding('utf8');
+    resposta.on('data', (parte) => { if (dados.length < 65536) dados += parte; });
+    resposta.on('end', () => {
+      if (finalizado) return;
+      finalizado = true;
+      try {
+        const json = JSON.parse(dados || '{}');
+        cb(resposta.statusCode >= 200 && resposta.statusCode < 300 && !!json.token);
+      } catch (error) {
+        cb(false);
+      }
+    });
+  });
+
+  requisicao.setTimeout(3000, () => requisicao.destroy(new Error('Timeout na autenticacao do PocketBase')));
+  requisicao.on('error', () => {
+    if (finalizado) return;
+    finalizado = true;
+    cb(false);
+  });
+  requisicao.end(corpo);
+}
+
 function waitForPB(cb, tries = 0) {
-  http.get(`http://127.0.0.1:${PB_PORT}/api/health`, () => cb(true)).on('error', () => {
+  let tentativaFinalizada = false;
+  const tentarNovamente = () => {
+    if (tentativaFinalizada) return;
+    tentativaFinalizada = true;
     if (tries >= 120) return cb(false);
     setTimeout(() => waitForPB(cb, tries + 1), 1000);
+  };
+
+  const requisicao = http.get(`http://127.0.0.1:${PB_PORT}/api/health`, (resposta) => {
+    resposta.resume();
+    if (resposta.statusCode < 200 || resposta.statusCode >= 300) {
+      return tentarNovamente();
+    }
+
+    // /api/health pode responder antes de a autenticacao do superusuario
+    // estar pronta. So liberamos o servidor quando o PocketBase autenticar.
+    validarAutenticacaoPocketBase((autenticado) => {
+      if (tentativaFinalizada) return;
+      if (!autenticado) return tentarNovamente();
+      tentativaFinalizada = true;
+      cb(true);
+    });
   });
+
+  requisicao.setTimeout(3000, () => requisicao.destroy(new Error('Timeout aguardando o PocketBase')));
+  requisicao.on('error', tentarNovamente);
 }
 
 function runSeed(cb) {
@@ -694,8 +757,16 @@ function reiniciar() {
   killExisting();
   startPocketBase();
   waitForPB((up) => {
-    if (up) ok('PocketBase respondeu.');
-    else warn('PocketBase nao respondeu dentro de 120 segundos; o Servidor sera iniciado mesmo assim.');
+    if (!up) {
+      warn('PocketBase nao respondeu dentro de 120 segundos. Servidor mantido desligado para evitar erros de conexao e login.');
+      stopProc('servidor');
+      sistemaParado = true;
+      sistemaIniciando = false;
+      mostrarControles();
+      return;
+    }
+
+    ok('PocketBase respondeu.');
     startServidor();
     sistemaParado = false;
     sistemaIniciando = false;
@@ -729,8 +800,16 @@ async function pausarOuRetomar() {
     sistemaIniciando = true;
     startPocketBase();
     waitForPB((up) => {
-      if (up) ok('PocketBase respondeu.');
-      else warn('PocketBase nao respondeu dentro de 120 segundos; o Servidor sera iniciado mesmo assim.');
+      if (!up) {
+        warn('PocketBase nao respondeu dentro de 120 segundos. Sistema continua pausado; o Servidor nao sera iniciado.');
+        sistemaIniciando = false;
+        pausaEmAndamento = false;
+        pausado = true;
+        mostrarControles();
+        return;
+      }
+
+      ok('PocketBase respondeu.');
       startServidor();
       setTimeout(() => {
         pausado = false;
@@ -841,10 +920,17 @@ async function verificarAtualizacao() {
   };
 
   if (tocou('Servidor/pocketbase/pb_migrations')) {
-    log('Migrations mudaram - reiniciando o PocketBase e re-seedando...');
+    log('Migrations mudaram - pausando a API antes de reiniciar o PocketBase...');
+    stopProc('servidor');
+    killPort(PORT_API);
+    log('Reiniciando o PocketBase e re-seedando...');
     startPocketBase();
     waitForPB((up) => {
-      if (!up) warn('PocketBase demorou a responder.');
+      if (!up) {
+        warn('PocketBase nao respondeu apos a migration. Servidor nao sera reiniciado; tente reiniciar o sistema depois de verificar o banco.');
+        atualizando = false;
+        return;
+      }
       ensureSuperuser();
       runSeed(finalizar);
     });
@@ -1073,9 +1159,16 @@ function main() {
       startPocketBase();
 
       waitForPB((up) => {
-        if (up) ok('PocketBase rodando');
-        else warn('PocketBase nao respondeu a tempo (seguindo mesmo assim).');
+        if (!up) {
+          warn('PocketBase nao respondeu dentro de 120 segundos. O Servidor nao sera iniciado para evitar falhas de autenticacao e consultas.');
+          sistemaIniciando = false;
+          sistemaParado = true;
+          setInterval(verificarAtualizacao, POLL_MS);
+          setupControls();
+          return;
+        }
 
+        ok('PocketBase rodando');
         runSeed(() => {
           log(`Iniciando o Servidor (API ${PORT_API} + front ${PORT_FRONT})...`);
           startServidor();
