@@ -138,6 +138,14 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
     diagnostico.crossdockingsComBusca = 0;
     diagnostico.chavesCrossdockNecessarias = 0;
     diagnostico.registrosIndexadosCrossdock = 0;
+    diagnostico.crossdockSolicitacoesSemNF = 0;
+    diagnostico.crossdockSolicitacoesSemPedido = 0;
+    diagnostico.crossdockNFsEncontradasNoEstoque = 0;
+    diagnostico.crossdockPedidosEncontradosNoEstoque = 0;
+    diagnostico.crossdockParesEncontradosSemFilial = 0;
+    diagnostico.crossdockChavesComCorrespondenciaExata = 0;
+    diagnostico.crossdockChavesSemCorrespondenciaNoConjunto = 0;
+    diagnostico.estoqueRegistrosComNFEPedido = 0;
     diagnostico.itensSolicitacao = 0;
     diagnostico.notasFiscais = 0;
     diagnostico.indiceCrossdockConstruido = false;
@@ -268,6 +276,9 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
   );
   const dadosCrossdockPorId = new Map();
   const chavesCrossdockNecessarias = new Set();
+  const nfsCrossdockSolicitadas = new Set();
+  const pedidosCrossdockSolicitados = new Set();
+  const filiaisEsperadasPorParNFEPedido = new Map();
 
   for (const solicitacaoId of idsCrossdockingsComBusca) {
     const id = String(solicitacaoId);
@@ -287,7 +298,18 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
       : '';
 
     dadosCrossdockPorId.set(id, { nfEsperada, pedidoEsperado, chaveEstoque });
-    if (chaveEstoque) chavesCrossdockNecessarias.add(chaveEstoque);
+    if (nfEsperada) nfsCrossdockSolicitadas.add(nfEsperada);
+    if (pedidoEsperado) pedidosCrossdockSolicitados.add(pedidoEsperado);
+    if (!nfEsperada && diagnostico) diagnostico.crossdockSolicitacoesSemNF += 1;
+    if (!pedidoEsperado && diagnostico) diagnostico.crossdockSolicitacoesSemPedido += 1;
+
+    if (chaveEstoque) {
+      chavesCrossdockNecessarias.add(chaveEstoque);
+      const chavePar = JSON.stringify([nfEsperada, pedidoEsperado]);
+      const filiaisEsperadas = filiaisEsperadasPorParNFEPedido.get(chavePar) || new Set();
+      filiaisEsperadas.add(String(solicitacao.filial_origem_id || ''));
+      filiaisEsperadasPorParNFEPedido.set(chavePar, filiaisEsperadas);
+    }
   }
 
   // O indice NF + Pedido + SAP custa uma varredura do estoque, mas agora so
@@ -295,11 +317,32 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
   const estoquePorNFEPedido = new Map();
   if (chavesCrossdockNecessarias.size > 0) {
     const inicioIndiceCrossdock = performance.now();
+    const nfsEncontradas = new Set();
+    const pedidosEncontrados = new Set();
+    const paresEncontrados = new Set();
+    const chavesExatasEncontradas = new Set();
+    const paresEncontradosEmOutraFilial = new Set();
+    let registrosComNFEPedido = 0;
+
     for (const estoque of listaEstoque) {
       const nf = normalizarIdentificador(estoque.nf_entrada);
-      if (!nf) continue;
       const pedido = normalizarIdentificador(estoque.documento_compras);
-      if (!pedido) continue;
+      if (nf && nfsCrossdockSolicitadas.has(nf)) nfsEncontradas.add(nf);
+      if (pedido && pedidosCrossdockSolicitados.has(pedido)) pedidosEncontrados.add(pedido);
+      if (!nf || !pedido) continue;
+
+      registrosComNFEPedido += 1;
+      const chavePar = JSON.stringify([nf, pedido]);
+      const filiaisEsperadas = filiaisEsperadasPorParNFEPedido.get(chavePar);
+      if (filiaisEsperadas) {
+        paresEncontrados.add(chavePar);
+        const filialEstoque = String(estoque.filial_id || '');
+        if (filiaisEsperadas.has(filialEstoque)) {
+          chavesExatasEncontradas.add(JSON.stringify([filialEstoque, nf, pedido]));
+        } else {
+          paresEncontradosEmOutraFilial.add(chavePar);
+        }
+      }
 
       const chave = JSON.stringify([String(estoque.filial_id || ''), nf, pedido]);
       if (!chavesCrossdockNecessarias.has(chave)) continue;
@@ -323,12 +366,25 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
       diagnostico.chavesCrossdockNecessarias = chavesCrossdockNecessarias.size;
       diagnostico.registrosIndexadosCrossdock = [...estoquePorNFEPedido.values()]
         .reduce((total, grupo) => total + grupo.itens.length, 0);
+      diagnostico.crossdockNFsEncontradasNoEstoque = nfsEncontradas.size;
+      diagnostico.crossdockPedidosEncontradosNoEstoque = pedidosEncontrados.size;
+      diagnostico.crossdockParesEncontradosSemFilial = paresEncontradosEmOutraFilial.size;
+      diagnostico.crossdockChavesComCorrespondenciaExata = chavesExatasEncontradas.size;
+      diagnostico.crossdockChavesSemCorrespondenciaNoConjunto =
+        Math.max(0, chavesCrossdockNecessarias.size - chavesExatasEncontradas.size);
+      diagnostico.estoqueRegistrosComNFEPedido = registrosComNFEPedido;
       diagnostico.tempoIndiceCrossdockMs = arredondarMs(performance.now() - inicioIndiceCrossdock);
     }
   } else if (diagnostico) {
     diagnostico.indiceCrossdockConstruido = false;
     diagnostico.chavesCrossdockNecessarias = 0;
     diagnostico.registrosIndexadosCrossdock = 0;
+    diagnostico.crossdockNFsEncontradasNoEstoque = 0;
+    diagnostico.crossdockPedidosEncontradosNoEstoque = 0;
+    diagnostico.crossdockParesEncontradosSemFilial = 0;
+    diagnostico.crossdockChavesComCorrespondenciaExata = 0;
+    diagnostico.crossdockChavesSemCorrespondenciaNoConjunto = 0;
+    diagnostico.estoqueRegistrosComNFEPedido = 0;
   }
 
   const adicionarReserva = (estoqueId, quantidade) => {
@@ -495,6 +551,14 @@ const listarEstoqueGeral = async (filial = '', incluirZerados = false) => {
       itensSolicitacao: 0,
       notasFiscais: 0,
       indiceCrossdockConstruido: false,
+      crossdockSolicitacoesSemNF: 0,
+      crossdockSolicitacoesSemPedido: 0,
+      crossdockNFsEncontradasNoEstoque: 0,
+      crossdockPedidosEncontradosNoEstoque: 0,
+      crossdockParesEncontradosSemFilial: 0,
+      crossdockChavesComCorrespondenciaExata: 0,
+      crossdockChavesSemCorrespondenciaNoConjunto: 0,
+      estoqueRegistrosComNFEPedido: 0,
       tempoConsultaSolicitacoesMs: 0,
       tempoConsultaVinculosMs: 0,
       tempoIndiceCrossdockMs: 0,
