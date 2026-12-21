@@ -21,6 +21,7 @@ const jwt = require('jsonwebtoken');
 const { performance } = require('perf_hooks');
 const { Server } = require('socket.io');
 const db = require('./src/db');
+const estoqueService = require('./src/services/estoqueService');
 
 const PORT_API = process.env.PORT_API || 3002;
 const PORT_FRONT = process.env.PORT_FRONT || 8083;
@@ -212,6 +213,8 @@ app.get('/api/monitor/metrics', async (req, res) => {
     // Metricas acumuladas desde a ultima inicializacao do backend.
     // O endpoint inteiro ja e restrito a requisicoes locais.
     bancoConsultas: db.obterMetricasConsultas(),
+    // Separa busca no banco, calculo de reservas e custo da resposta HTTP.
+    estoqueDesempenho: estoqueService.obterMetricasDesempenhoEstoque(),
     uptimeSegundos: Math.floor(process.uptime()),
     erroBanco,
   });
