@@ -2,29 +2,29 @@
 const { performance } = require('perf_hooks');
 const service = require('../services/estoqueService');
 
-function responder(res, statusCode, payload) {
-  const inicioResposta = performance.now();
+function responder(res, statusCode, payload, inicioRequisicao) {
   res.once('finish', () => {
-    service.registrarTempoRespostaEstoque(performance.now() - inicioResposta);
+    service.registrarTempoRespostaEstoque(performance.now() - inicioRequisicao);
   });
 
   const inicioJson = performance.now();
   res.status(statusCode).json(payload);
-  // Mede apenas a serializacao/sincronizacao inicial do Express. O evento
-  // finish acima mede o tempo ate a resposta terminar de sair pelo socket.
+  // tempoJson mede a serializacao inicial; tempoResposta inclui banco,
+  // calculo das reservas, preparacao e envio completo pelo socket.
   service.registrarTempoJsonEstoque(performance.now() - inicioJson, statusCode);
 }
 
 const listar = async (req, res) => {
+  const inicioRequisicao = performance.now();
   try {
     // Aceita os dois nomes usados pelas telas existentes.
     const filial = req.query.filial || req.query.filial_id || '';
     const incluirZerados = req.query.rastreabilidade === 'true';
     const dados = await service.listarEstoqueGeral(filial, incluirZerados);
-    responder(res, 200, { sucesso: true, dados });
+    responder(res, 200, { sucesso: true, dados }, inicioRequisicao);
   } catch (error) {
     console.error('[Erro ao listar estoque]:', error);
-    responder(res, 500, { sucesso: false, erro: 'Falha ao buscar dados do estoque físico.' });
+    responder(res, 500, { sucesso: false, erro: 'Falha ao buscar dados do estoque físico.' }, inicioRequisicao);
   }
 };
 
