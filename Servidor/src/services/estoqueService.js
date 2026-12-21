@@ -3,6 +3,7 @@
 // DESCRICAO: Estoque fisico no PocketBase e calculo central de reservas.
 // =================================================================
 const db = require('../db');
+const { performance } = require('perf_hooks');
 
 // Tipos que comprometem saldo enquanto a solicitacao ainda esta pendente.
 const TIPOS_QUE_RESERVAM = [
@@ -11,6 +12,98 @@ const TIPOS_QUE_RESERVAM = [
   'Transfer. WBS',
   'Crossdocking',
 ];
+
+// A paginacao do estoque usa quatro leituras simultaneas, um aumento pequeno
+// em relacao ao lote anterior (3), limitado para nao sobrecarregar o PocketBase.
+const CONCORRENCIA_PAGINACAO_ESTOQUE = 4;
+
+// Metricas locais para separar o custo do banco, das reservas e da preparacao
+// da resposta. Nenhum dado dos materiais ou das solicitacoes e armazenado aqui.
+const metricasDesempenhoEstoque = {
+  totalListagens: 0,
+  totalErros: 0,
+  requisicoesCompartilhadas: 0,
+  tempoBuscaTotalMs: 0,
+  tempoReservasTotalMs: 0,
+  tempoFormatacaoTotalMs: 0,
+  tempoServicoTotalMs: 0,
+  ultimaListagem: null,
+  resposta: {
+    totalRespostas: 0,
+    totalRespostasFinalizadas: 0,
+    respostasComErro: 0,
+    tempoJsonTotalMs: 0,
+    tempoJsonMaximoMs: 0,
+    ultimaTempoJsonMs: 0,
+    tempoRespostaTotalMs: 0,
+    tempoRespostaMaximoMs: 0,
+    ultimaTempoRespostaMs: 0,
+  },
+};
+
+const arredondarMs = (valor) => Number(Math.max(0, Number(valor) || 0).toFixed(1));
+
+function registrarMetricasListagem(metrica) {
+  metricasDesempenhoEstoque.totalListagens += 1;
+  if (metrica.erro) metricasDesempenhoEstoque.totalErros += 1;
+  metricasDesempenhoEstoque.tempoBuscaTotalMs += metrica.tempoBuscaMs || 0;
+  metricasDesempenhoEstoque.tempoReservasTotalMs += metrica.tempoReservasMs || 0;
+  metricasDesempenhoEstoque.tempoFormatacaoTotalMs += metrica.tempoFormatacaoMs || 0;
+  metricasDesempenhoEstoque.tempoServicoTotalMs += metrica.tempoTotalServicoMs || 0;
+  metricasDesempenhoEstoque.ultimaListagem = {
+    ...metrica,
+    tempoBuscaMs: arredondarMs(metrica.tempoBuscaMs),
+    tempoReservasMs: arredondarMs(metrica.tempoReservasMs),
+    tempoFormatacaoMs: arredondarMs(metrica.tempoFormatacaoMs),
+    tempoTotalServicoMs: arredondarMs(metrica.tempoTotalServicoMs),
+  };
+}
+
+function registrarTempoJsonEstoque(tempoMs, statusCode) {
+  const resposta = metricasDesempenhoEstoque.resposta;
+  const duracao = Math.max(0, Number(tempoMs) || 0);
+  resposta.totalRespostas += 1;
+  if (Number(statusCode) >= 500) resposta.respostasComErro += 1;
+  resposta.tempoJsonTotalMs += duracao;
+  resposta.tempoJsonMaximoMs = Math.max(resposta.tempoJsonMaximoMs, duracao);
+  resposta.ultimaTempoJsonMs = duracao;
+}
+
+function registrarTempoRespostaEstoque(tempoMs) {
+  const resposta = metricasDesempenhoEstoque.resposta;
+  const duracao = Math.max(0, Number(tempoMs) || 0);
+  resposta.totalRespostasFinalizadas += 1;
+  resposta.tempoRespostaTotalMs += duracao;
+  resposta.tempoRespostaMaximoMs = Math.max(resposta.tempoRespostaMaximoMs, duracao);
+  resposta.ultimaTempoRespostaMs = duracao;
+}
+
+function obterMetricasDesempenhoEstoque() {
+  const total = metricasDesempenhoEstoque.totalListagens;
+  const resposta = metricasDesempenhoEstoque.resposta;
+  return {
+    concorrenciaPaginacao: CONCORRENCIA_PAGINACAO_ESTOQUE,
+    totalListagens: total,
+    totalErros: metricasDesempenhoEstoque.totalErros,
+    requisicoesCompartilhadas: metricasDesempenhoEstoque.requisicoesCompartilhadas,
+    tempoMedioBuscaMs: arredondarMs(total ? metricasDesempenhoEstoque.tempoBuscaTotalMs / total : 0),
+    tempoMedioReservasMs: arredondarMs(total ? metricasDesempenhoEstoque.tempoReservasTotalMs / total : 0),
+    tempoMedioFormatacaoMs: arredondarMs(total ? metricasDesempenhoEstoque.tempoFormatacaoTotalMs / total : 0),
+    tempoMedioServicoMs: arredondarMs(total ? metricasDesempenhoEstoque.tempoServicoTotalMs / total : 0),
+    ultimaListagem: metricasDesempenhoEstoque.ultimaListagem,
+    resposta: {
+      totalRespostas: resposta.totalRespostas,
+      totalRespostasFinalizadas: resposta.totalRespostasFinalizadas,
+      respostasComErro: resposta.respostasComErro,
+      tempoMedioJsonMs: arredondarMs(resposta.totalRespostas ? resposta.tempoJsonTotalMs / resposta.totalRespostas : 0),
+      tempoMaximoJsonMs: arredondarMs(resposta.tempoJsonMaximoMs),
+      ultimaTempoJsonMs: arredondarMs(resposta.ultimaTempoJsonMs),
+      tempoMedioRespostaMs: arredondarMs(resposta.totalRespostasFinalizadas ? resposta.tempoRespostaTotalMs / resposta.totalRespostasFinalizadas : 0),
+      tempoMaximoRespostaMs: arredondarMs(resposta.tempoRespostaMaximoMs),
+      ultimaTempoRespostaMs: arredondarMs(resposta.ultimaTempoRespostaMs),
+    },
+  };
+}
 
 const normalizar = (valor) => String(valor || '').trim().replace(/\s+/g, ' ').toUpperCase();
 
@@ -26,8 +119,8 @@ const normalizarIdentificador = (valor) => {
 // - Saída total: reserva o saldo livre de todos os registros da NF + Pedido.
 // A ordenação por criação mantém as solicitações mais antigas na frente.
 const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
-  const estoquePorId = new Map((estoques || []).map((item) => [String(item.id), item]));
   const reservas = new Map();
+  const diagnostico = opcoes && opcoes.__diagnostico ? opcoes.__diagnostico : null;
   const excluirSolicitacaoId = opcoes.excluirSolicitacaoId ? String(opcoes.excluirSolicitacaoId) : '';
   const considerarSomenteAnterioresA = opcoes.considerarSomenteAnterioresA || null;
   const converterData = (valor) => {
@@ -36,37 +129,35 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
     return Number.isFinite(timestamp) ? timestamp : 0;
   };
   const dataReferencia = converterData(considerarSomenteAnterioresA);
+  const listaEstoque = Array.isArray(estoques) ? estoques : [];
 
-  if (estoquePorId.size === 0) return reservas;
-
-  // Pre-indexa o estoque para as reservas de Crossdocking.
-  // Antes, cada Crossdocking percorria novamente todos os registros de estoque
-  // para localizar NF + Pedido e, depois, fazia outra filtragem por SAP.
-  // Com 17 mil itens e varias solicitacoes pendentes isso gerava muitas
-  // comparacoes repetidas. Os arrays preservam a ordem original do estoque.
-  const estoquePorNFEPedido = new Map();
-  for (const estoque of estoquePorId.values()) {
-    const filial = String(estoque.filial_id || '');
-    const nf = normalizarIdentificador(estoque.nf_entrada);
-    const pedido = normalizarIdentificador(estoque.documento_compras);
-    if (!nf || !pedido) continue;
-
-    const chave = JSON.stringify([filial, nf, pedido]);
-    let grupo = estoquePorNFEPedido.get(chave);
-    if (!grupo) {
-      grupo = { itens: [], porSAP: new Map() };
-      estoquePorNFEPedido.set(chave, grupo);
-    }
-
-    grupo.itens.push(estoque);
-
-    const sap = normalizarIdentificador(estoque.desenho_sap);
-    if (sap) {
-      const itensSAP = grupo.porSAP.get(sap) || [];
-      itensSAP.push(estoque);
-      grupo.porSAP.set(sap, itensSAP);
-    }
+  if (diagnostico) {
+    diagnostico.solicitacoesPendentes = 0;
+    diagnostico.solicitacoesConsideradas = 0;
+    diagnostico.crossdockingsPendentes = 0;
+    diagnostico.crossdockingsComBusca = 0;
+    diagnostico.chavesCrossdockNecessarias = 0;
+    diagnostico.registrosIndexadosCrossdock = 0;
+    diagnostico.itensSolicitacao = 0;
+    diagnostico.notasFiscais = 0;
+    diagnostico.indiceCrossdockConstruido = false;
+    diagnostico.tempoConsultaSolicitacoesMs = 0;
+    diagnostico.tempoConsultaVinculosMs = 0;
+    diagnostico.tempoIndiceCrossdockMs = 0;
   }
+
+  if (listaEstoque.length === 0) return reservas;
+
+  // Primeiro coletamos apenas as filiais. A Map completa de 22 mil registros
+  // e o indice de Crossdocking so sao montados quando ha reservas a calcular.
+  const filiaisSet = new Set();
+  let todosEstoquesTemFilial = true;
+  for (const estoque of listaEstoque) {
+    const filial = String(estoque.filial_id || '').trim();
+    if (filial) filiaisSet.add(filial);
+    else todosEstoquesTemFilial = false;
+  }
+  const filiaisEstoque = [...filiaisSet];
 
   const parametrosTipos = { status: 'Pendente' };
   const expressaoTipos = TIPOS_QUE_RESERVAM
@@ -80,14 +171,6 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
   // trazer solicitacoes pendentes de filiais que nao participam deste calculo.
   // Registros sem filial continuam incluidos para preservar reservas antigas
   // que estejam vinculadas diretamente por estoque_id.
-  const filiaisEstoque = [...new Set(
-    [...estoquePorId.values()]
-      .map((item) => String(item.filial_id || '').trim())
-      .filter(Boolean)
-  )];
-  const todosEstoquesTemFilial = [...estoquePorId.values()].every(
-    (item) => String(item.filial_id || '').trim() !== ''
-  );
   let expressaoFiliais = '';
 
   if (todosEstoquesTemFilial && filiaisEstoque.length > 0) {
@@ -102,11 +185,16 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
     expressaoFiliais = ` && (${condicoesFiliais.join(' || ')})`;
   }
 
+  const inicioConsultaSolicitacoes = performance.now();
   const pendentes = await db.listar('solicitacoes', {
     filter: db.f(`status = {:status} && (${expressaoTipos})${expressaoFiliais}`, parametrosTipos),
     fields: 'id,tipo,filial_origem_id,documento_compras,observacoes,created_at',
     sort: 'created_at',
   });
+  if (diagnostico) {
+    diagnostico.solicitacoesPendentes = pendentes.length;
+    diagnostico.tempoConsultaSolicitacoesMs = arredondarMs(performance.now() - inicioConsultaSolicitacoes);
+  }
 
   const pendentesFiltradas = pendentes.filter((solicitacao) => {
     if (String(solicitacao.id) === excluirSolicitacaoId) return false;
@@ -120,23 +208,24 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
     return String(solicitacao.id) < excluirSolicitacaoId;
   });
 
+  if (diagnostico) diagnostico.solicitacoesConsideradas = pendentesFiltradas.length;
   if (pendentesFiltradas.length === 0) return reservas;
+
+  // A partir daqui ha solicitacoes que podem reservar itens. Montamos o indice
+  // por ID apenas agora, evitando uma Map grande em cargas sem reservas.
+  const estoquePorId = new Map();
+  for (const estoque of listaEstoque) estoquePorId.set(String(estoque.id), estoque);
 
   const idsSolicitacoes = pendentesFiltradas.map((item) => item.id);
   const idsCrossdockings = pendentesFiltradas
     .filter((item) => item.tipo === 'Crossdocking')
     .map((item) => item.id);
+  if (diagnostico) diagnostico.crossdockingsPendentes = idsCrossdockings.length;
 
-  const [itensPendentes, notasFiscais] = await Promise.all([
-    db.listarPorIds('solicitacoes_itens', 'solicitacao_id', idsSolicitacoes, {
-      fields: 'id,solicitacao_id,estoque_id,quantidade_solicitada,desenho_sap_manual,nf_entrada,documento_compras',
-    }),
-    idsCrossdockings.length > 0
-      ? db.listarPorIds('notas_fiscais', 'solicitacao_id', idsCrossdockings, {
-          fields: 'solicitacao_id,numero_nf',
-        })
-      : Promise.resolve([]),
-  ]);
+  const inicioConsultaVinculos = performance.now();
+  const itensPendentes = await db.listarPorIds('solicitacoes_itens', 'solicitacao_id', idsSolicitacoes, {
+    fields: 'id,solicitacao_id,estoque_id,quantidade_solicitada,desenho_sap_manual,nf_entrada,documento_compras',
+  });
 
   const itensPorSolicitacao = new Map();
   for (const item of itensPendentes) {
@@ -145,11 +234,101 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
     itensPorSolicitacao.set(String(item.solicitacao_id), lista);
   }
 
+  // Crossdocking com todos os itens ja vinculados reserva por estoque_id; nao
+  // precisa consultar notas fiscais nem montar o indice alternativo NF/Pedido/SAP.
+  const idsCrossdockingsComBusca = idsCrossdockings.filter((solicitacaoId) => {
+    const itens = itensPorSolicitacao.get(String(solicitacaoId)) || [];
+    return itens.length === 0 || itens.some((item) =>
+      !item.estoque_id || !estoquePorId.has(String(item.estoque_id))
+    );
+  });
+
+  const notasFiscais = idsCrossdockingsComBusca.length > 0
+    ? await db.listarPorIds('notas_fiscais', 'solicitacao_id', idsCrossdockingsComBusca, {
+        fields: 'solicitacao_id,numero_nf',
+      })
+    : [];
+
+  if (diagnostico) {
+    diagnostico.itensSolicitacao = itensPendentes.length;
+    diagnostico.crossdockingsComBusca = idsCrossdockingsComBusca.length;
+    diagnostico.notasFiscais = notasFiscais.length;
+    diagnostico.tempoConsultaVinculosMs = arredondarMs(performance.now() - inicioConsultaVinculos);
+  }
+
   const nfPorSolicitacao = new Map();
   for (const nf of notasFiscais) {
     if (!nfPorSolicitacao.has(String(nf.solicitacao_id))) {
       nfPorSolicitacao.set(String(nf.solicitacao_id), nf.numero_nf);
     }
+  }
+
+  const solicitacoesPorId = new Map(
+    pendentesFiltradas.map((solicitacao) => [String(solicitacao.id), solicitacao])
+  );
+  const dadosCrossdockPorId = new Map();
+  const chavesCrossdockNecessarias = new Set();
+
+  for (const solicitacaoId of idsCrossdockingsComBusca) {
+    const id = String(solicitacaoId);
+    const solicitacao = solicitacoesPorId.get(id);
+    const itens = itensPorSolicitacao.get(id) || [];
+    if (!solicitacao) continue;
+
+    const nfEsperada = normalizarIdentificador(
+      nfPorSolicitacao.get(id) || (itens[0] && itens[0].nf_entrada)
+    );
+    const pedidoEsperado = normalizarIdentificador(
+      solicitacao.documento_compras ||
+      (itens.find((item) => item.documento_compras) || {}).documento_compras
+    );
+    const chaveEstoque = nfEsperada && pedidoEsperado
+      ? JSON.stringify([String(solicitacao.filial_origem_id || ''), nfEsperada, pedidoEsperado])
+      : '';
+
+    dadosCrossdockPorId.set(id, { nfEsperada, pedidoEsperado, chaveEstoque });
+    if (chaveEstoque) chavesCrossdockNecessarias.add(chaveEstoque);
+  }
+
+  // O indice NF + Pedido + SAP custa uma varredura do estoque, mas agora so
+  // armazena grupos realmente solicitados por Crossdockings sem vinculo.
+  const estoquePorNFEPedido = new Map();
+  if (chavesCrossdockNecessarias.size > 0) {
+    const inicioIndiceCrossdock = performance.now();
+    for (const estoque of listaEstoque) {
+      const nf = normalizarIdentificador(estoque.nf_entrada);
+      if (!nf) continue;
+      const pedido = normalizarIdentificador(estoque.documento_compras);
+      if (!pedido) continue;
+
+      const chave = JSON.stringify([String(estoque.filial_id || ''), nf, pedido]);
+      if (!chavesCrossdockNecessarias.has(chave)) continue;
+
+      let grupo = estoquePorNFEPedido.get(chave);
+      if (!grupo) {
+        grupo = { itens: [], porSAP: new Map() };
+        estoquePorNFEPedido.set(chave, grupo);
+      }
+
+      grupo.itens.push(estoque);
+      const sap = normalizarIdentificador(estoque.desenho_sap);
+      if (sap) {
+        const itensSAP = grupo.porSAP.get(sap) || [];
+        itensSAP.push(estoque);
+        grupo.porSAP.set(sap, itensSAP);
+      }
+    }
+    if (diagnostico) {
+      diagnostico.indiceCrossdockConstruido = true;
+      diagnostico.chavesCrossdockNecessarias = chavesCrossdockNecessarias.size;
+      diagnostico.registrosIndexadosCrossdock = [...estoquePorNFEPedido.values()]
+        .reduce((total, grupo) => total + grupo.itens.length, 0);
+      diagnostico.tempoIndiceCrossdockMs = arredondarMs(performance.now() - inicioIndiceCrossdock);
+    }
+  } else if (diagnostico) {
+    diagnostico.indiceCrossdockConstruido = false;
+    diagnostico.chavesCrossdockNecessarias = 0;
+    diagnostico.registrosIndexadosCrossdock = 0;
   }
 
   const adicionarReserva = (estoqueId, quantidade) => {
@@ -200,21 +379,16 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
       }
     }
 
-    const nfEsperada = normalizarIdentificador(
-      nfPorSolicitacao.get(String(solicitacao.id)) || (itens[0] && itens[0].nf_entrada)
-    );
-    const pedidoEsperado = normalizarIdentificador(
-      solicitacao.documento_compras ||
-      (itens.find((item) => item.documento_compras) || {}).documento_compras
-    );
+    // Se todos os itens ja foram vinculados, as reservas acima resolvem o caso.
+    // Evita qualquer trabalho adicional de NF/Pedido para essa solicitacao.
+    if (itens.length > 0 && itensSemVinculo.length === 0) continue;
 
-    if (!nfEsperada || !pedidoEsperado) continue;
+    const dadosCrossdock = dadosCrossdockPorId.get(String(solicitacao.id)) || {};
+    const nfEsperada = dadosCrossdock.nfEsperada || '';
+    const pedidoEsperado = dadosCrossdock.pedidoEsperado || '';
+    const chaveEstoque = dadosCrossdock.chaveEstoque || '';
+    if (!nfEsperada || !pedidoEsperado || !chaveEstoque) continue;
 
-    const chaveEstoque = JSON.stringify([
-      String(solicitacao.filial_origem_id || ''),
-      nfEsperada,
-      pedidoEsperado,
-    ]);
     const grupoEstoque = estoquePorNFEPedido.get(chaveEstoque);
     const estoqueDaNFEPedido = grupoEstoque ? grupoEstoque.itens : [];
 
@@ -260,9 +434,9 @@ const paraFront = (r) => ({
 // db.pagina ja existe nas versoes anteriores do projeto e mantem a medicao
 // individual de cada requisicao. Assim, o service continua compativel caso
 // apenas este arquivo seja substituido durante uma atualizacao.
-async function listarEstoquePaginado(colecao, opcoes = {}, porPagina = 1000, concorrencia = 3) {
+async function listarEstoquePaginado(colecao, opcoes = {}, porPagina = 1000, concorrencia = CONCORRENCIA_PAGINACAO_ESTOQUE) {
   const limite = Math.max(1, Math.min(1000, Number(porPagina) || 1000));
-  const paralelismo = Math.max(1, Math.min(3, Number(concorrencia) || 3));
+  const paralelismo = Math.max(1, Math.min(4, Number(concorrencia) || CONCORRENCIA_PAGINACAO_ESTOQUE));
 
   // Compatibilidade com uma instalacao que ja tenha a funcao auxiliar no db.
   if (typeof db.listarPaginadoConcorrente === 'function') {
@@ -302,37 +476,82 @@ const listarEstoqueGeral = async (filial = '', incluirZerados = false) => {
   const filialChave = filial === '' || filial == null ? 'TODOS' : String(filial);
   const chave = `${filialChave}|${incluirZerados ? 'todos' : 'com-saldo'}`;
   const existente = listagensEstoqueEmAndamento.get(chave);
-  if (existente) return existente;
+  if (existente) {
+    metricasDesempenhoEstoque.requisicoesCompartilhadas += 1;
+    return existente;
+  }
 
   const requisicao = (async () => {
-    const condicoes = [];
-    const parametros = {};
+    const inicioServico = performance.now();
+    const metrica = {
+      filial: filialChave,
+      incluirZerados: Boolean(incluirZerados),
+      concorrenciaPaginacao: CONCORRENCIA_PAGINACAO_ESTOQUE,
+      registros: 0,
+      reservasCalculadas: 0,
+      solicitacoesPendentes: 0,
+      solicitacoesConsideradas: 0,
+      crossdockingsPendentes: 0,
+      itensSolicitacao: 0,
+      notasFiscais: 0,
+      indiceCrossdockConstruido: false,
+      tempoConsultaSolicitacoesMs: 0,
+      tempoConsultaVinculosMs: 0,
+      tempoIndiceCrossdockMs: 0,
+      tempoBuscaMs: 0,
+      tempoReservasMs: 0,
+      tempoFormatacaoMs: 0,
+      tempoTotalServicoMs: 0,
+      erroCalculoReservas: false,
+      erro: false,
+    };
 
-    if (!incluirZerados) condicoes.push('quantidade_disponivel > 0');
-
-    if (filial && filial !== 'TODOS') {
-      condicoes.push('filial_id = {:filial}');
-      parametros.filial = String(filial);
-    }
-
-    const itens = await listarEstoquePaginado('estoque', {
-      filter: condicoes.length ? db.f(condicoes.join(' && '), parametros) : '',
-      sort: 'part_number',
-    }, 1000, 3);
-
-    let mapaReservas = new Map();
     try {
-      mapaReservas = await calcularReservasPendentes(itens);
-    } catch (erro) {
-      // Em caso de falha de consulta, nao mascaramos o erro no log.
-      // O frontend ainda recebe os itens, como no comportamento anterior.
-      console.error('[Erro ao calcular reservas do estoque]:', erro.message);
-    }
+      const condicoes = [];
+      const parametros = {};
+      if (!incluirZerados) condicoes.push('quantidade_disponivel > 0');
+      if (filial && filial !== 'TODOS') {
+        condicoes.push('filial_id = {:filial}');
+        parametros.filial = String(filial);
+      }
 
-    return itens.map((item) => ({
-      ...paraFront(item),
-      quantidade_reservada: mapaReservas.get(String(item.id)) || 0,
-    }));
+      const inicioBusca = performance.now();
+      const itens = await listarEstoquePaginado('estoque', {
+        filter: condicoes.length ? db.f(condicoes.join(' && '), parametros) : '',
+        sort: 'part_number',
+      }, 1000, CONCORRENCIA_PAGINACAO_ESTOQUE);
+      metrica.tempoBuscaMs = performance.now() - inicioBusca;
+      metrica.registros = itens.length;
+
+      let mapaReservas = new Map();
+      const diagnosticoReservas = {};
+      const inicioReservas = performance.now();
+      try {
+        mapaReservas = await calcularReservasPendentes(itens, { __diagnostico: diagnosticoReservas });
+      } catch (erro) {
+        metrica.erroCalculoReservas = true;
+        // Preserva o comportamento anterior: falha nas reservas nao oculta os itens.
+        console.error('[Erro ao calcular reservas do estoque]:', erro.message);
+      }
+      metrica.tempoReservasMs = performance.now() - inicioReservas;
+      metrica.reservasCalculadas = mapaReservas.size;
+      Object.assign(metrica, diagnosticoReservas);
+
+      const inicioFormatacao = performance.now();
+      const dados = itens.map((item) => ({
+        ...paraFront(item),
+        quantidade_reservada: mapaReservas.get(String(item.id)) || 0,
+      }));
+      metrica.tempoFormatacaoMs = performance.now() - inicioFormatacao;
+      metrica.tempoTotalServicoMs = performance.now() - inicioServico;
+      registrarMetricasListagem(metrica);
+      return dados;
+    } catch (erro) {
+      metrica.erro = true;
+      metrica.tempoTotalServicoMs = performance.now() - inicioServico;
+      registrarMetricasListagem(metrica);
+      throw erro;
+    }
   })();
 
   listagensEstoqueEmAndamento.set(chave, requisicao);
@@ -383,5 +602,8 @@ module.exports = {
   listarEstoqueGeral,
   atualizarItemEstoque,
   calcularReservasPendentes,
+  obterMetricasDesempenhoEstoque,
+  registrarTempoJsonEstoque,
+  registrarTempoRespostaEstoque,
   TIPOS_QUE_RESERVAM,
 };
