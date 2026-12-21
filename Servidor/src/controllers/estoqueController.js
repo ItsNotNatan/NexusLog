@@ -1,5 +1,19 @@
 // src/controllers/estoqueController.js
+const { performance } = require('perf_hooks');
 const service = require('../services/estoqueService');
+
+function responder(res, statusCode, payload) {
+  const inicioResposta = performance.now();
+  res.once('finish', () => {
+    service.registrarTempoRespostaEstoque(performance.now() - inicioResposta);
+  });
+
+  const inicioJson = performance.now();
+  res.status(statusCode).json(payload);
+  // Mede apenas a serializacao/sincronizacao inicial do Express. O evento
+  // finish acima mede o tempo ate a resposta terminar de sair pelo socket.
+  service.registrarTempoJsonEstoque(performance.now() - inicioJson, statusCode);
+}
 
 const listar = async (req, res) => {
   try {
@@ -7,20 +21,19 @@ const listar = async (req, res) => {
     const filial = req.query.filial || req.query.filial_id || '';
     const incluirZerados = req.query.rastreabilidade === 'true';
     const dados = await service.listarEstoqueGeral(filial, incluirZerados);
-    res.status(200).json({ sucesso: true, dados });
+    responder(res, 200, { sucesso: true, dados });
   } catch (error) {
     console.error('[Erro ao listar estoque]:', error);
-    res.status(500).json({ sucesso: false, erro: 'Falha ao buscar dados do estoque físico.' });
+    responder(res, 500, { sucesso: false, erro: 'Falha ao buscar dados do estoque físico.' });
   }
 };
 
-// ✨ NOVO CONTROLADOR: Lida com a edição inline
+// Lida com a edição inline.
 const atualizar = async (req, res) => {
   const { id } = req.params;
   const dados = req.body;
 
   try {
-    // Basicamente, pegamos no ID da URL e nos dados do corpo (alocacao, quantidade, etc.) e mandamos para o serviço
     await service.atualizarItemEstoque(id, dados);
     res.status(200).json({ sucesso: true, mensagem: 'Item atualizado com sucesso!' });
   } catch (error) {
@@ -31,5 +44,5 @@ const atualizar = async (req, res) => {
 
 module.exports = {
   listar,
-  atualizar // ✨ Exportar o novo controlador
+  atualizar,
 };
