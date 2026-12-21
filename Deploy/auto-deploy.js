@@ -633,33 +633,75 @@ function validarAutenticacaoPocketBase(cb) {
   requisicao.end(corpo);
 }
 
-function waitForPB(cb, tries = 0) {
-  let tentativaFinalizada = false;
+const PB_START_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutos para computadores/bancos mais lentos
+
+function waitForPB(cb, timeoutMs = PB_START_TIMEOUT_MS) {
+  const inicio = Date.now();
+  let finalizado = false;
+
+  const concluir = (resultado) => {
+    if (finalizado) return;
+    finalizado = true;
+    cb(resultado);
+  };
+
   const tentarNovamente = () => {
-    if (tentativaFinalizada) return;
-    tentativaFinalizada = true;
-    if (tries >= 120) return cb(false);
-    setTimeout(() => waitForPB(cb, tries + 1), 1000);
+    if (finalizado) return;
+    const restante = timeoutMs - (Date.now() - inicio);
+    if (restante <= 0) return concluir(false);
+    setTimeout(tentar, Math.min(1000, restante));
+  };
+
+  const tentar = () => {
+    if (finalizado) return;
+    if (Date.now() - inicio >= timeoutMs) return concluir(false);
+
+    let tentativaFinalizada = false;
+    const falhou = () => {
+      if (tentativaFinalizada || finalizado) return;
+      tentativaFinalizada = true;
+      tentarNovamente();
+    };
+
+    const requisicao = http.get(`http://127.0.0.1:${PB_PORT}/api/health`, (resposta) => {
+      resposta.resume();
+      if (resposta.statusCode < 200 || resposta.statusCode >= 300) return falhou();
+
+      // /api/health pode responder antes de a autenticacao do superusuario
+      // estar pronta. So liberamos o servidor quando o PocketBase autenticar.
+      validarAutenticacaoPocketBase((autenticado) => {
+        if (tentativaFinalizada || finalizado) return;
+        if (!autenticado) return falhou();
+        tentativaFinalizada = true;
+        concluir(true);
+      });
+    });
+
+    requisicao.setTimeout(2500, () => requisicao.destroy(new Error('Timeout aguardando o PocketBase')));
+    requisicao.on('error', falhou);
+  };
+
+  tentar();
+}
+
+// Verifica uma instancia ja existente sem reinicia-la. Isso evita derrubar
+// um PocketBase que terminou de subir depois de um timeout anterior.
+function verificarPocketBaseAgora(cb) {
+  let finalizado = false;
+  const concluir = (resultado) => {
+    if (finalizado) return;
+    finalizado = true;
+    cb(resultado);
   };
 
   const requisicao = http.get(`http://127.0.0.1:${PB_PORT}/api/health`, (resposta) => {
     resposta.resume();
-    if (resposta.statusCode < 200 || resposta.statusCode >= 300) {
-      return tentarNovamente();
-    }
-
-    // /api/health pode responder antes de a autenticacao do superusuario
-    // estar pronta. So liberamos o servidor quando o PocketBase autenticar.
-    validarAutenticacaoPocketBase((autenticado) => {
-      if (tentativaFinalizada) return;
-      if (!autenticado) return tentarNovamente();
-      tentativaFinalizada = true;
-      cb(true);
-    });
+    if (resposta.statusCode < 200 || resposta.statusCode >= 300) return concluir(false);
+    validarAutenticacaoPocketBase(concluir);
   });
 
-  requisicao.setTimeout(3000, () => requisicao.destroy(new Error('Timeout aguardando o PocketBase')));
-  requisicao.on('error', tentarNovamente);
+  requisicao.setTimeout(2500, () => requisicao.destroy(new Error('Timeout verificando PocketBase')));
+  requisicao.on('error', () => concluir(false));
 }
 
 function runSeed(cb) {
@@ -754,19 +796,12 @@ function reiniciar() {
 
   sistemaIniciando = true;
   log('Reiniciando os servidores...');
-  killExisting();
-  startPocketBase();
-  waitForPB((up) => {
-    if (!up) {
-      warn('PocketBase nao respondeu dentro de 120 segundos. Servidor mantido desligado para evitar erros de conexao e login.');
-      stopProc('servidor');
-      sistemaParado = true;
-      sistemaIniciando = false;
-      mostrarControles();
-      return;
-    }
+  stopProc('servidor');
+  killPort(PORT_API);
+  killPort(PORT_FRONT);
 
-    ok('PocketBase respondeu.');
+  const iniciarServidorQuandoBancoEstiverPronto = () => {
+    ok('PocketBase respondeu e autenticou.');
     startServidor();
     sistemaParado = false;
     sistemaIniciando = false;
@@ -774,6 +809,29 @@ function reiniciar() {
       ok('Reinicio solicitado concluido.');
       mostrarControles();
     }, 1500);
+  };
+
+  verificarPocketBaseAgora((jaPronto) => {
+    if (jaPronto) {
+      ok('PocketBase ja estava ativo; mantendo a instancia atual.');
+      return iniciarServidorQuandoBancoEstiverPronto();
+    }
+
+    // So reinicia o banco quando a verificacao confirmar que ele nao esta pronto.
+    stopProc('pocketbase');
+    killPort(PB_PORT);
+    startPocketBase();
+    waitForPB((up) => {
+      if (!up) {
+        warn('PocketBase nao respondeu dentro de 300 segundos. Servidor mantido desligado para evitar erros de conexao e login.');
+        stopProc('servidor');
+        sistemaParado = true;
+        sistemaIniciando = false;
+        mostrarControles();
+        return;
+      }
+      iniciarServidorQuandoBancoEstiverPronto();
+    });
   });
   return true;
 }
@@ -801,7 +859,7 @@ async function pausarOuRetomar() {
     startPocketBase();
     waitForPB((up) => {
       if (!up) {
-        warn('PocketBase nao respondeu dentro de 120 segundos. Sistema continua pausado; o Servidor nao sera iniciado.');
+        warn('PocketBase nao respondeu dentro de 300 segundos. Sistema continua pausado; o Servidor nao sera iniciado.');
         sistemaIniciando = false;
         pausaEmAndamento = false;
         pausado = true;
@@ -927,7 +985,7 @@ async function verificarAtualizacao() {
     startPocketBase();
     waitForPB((up) => {
       if (!up) {
-        warn('PocketBase nao respondeu apos a migration. Servidor nao sera reiniciado; tente reiniciar o sistema depois de verificar o banco.');
+        warn('PocketBase nao respondeu dentro de 300 segundos apos a migration. Servidor nao sera reiniciado; tente reiniciar o sistema depois de verificar o banco.');
         atualizando = false;
         return;
       }
@@ -1160,7 +1218,7 @@ function main() {
 
       waitForPB((up) => {
         if (!up) {
-          warn('PocketBase nao respondeu dentro de 120 segundos. O Servidor nao sera iniciado para evitar falhas de autenticacao e consultas.');
+          warn('PocketBase nao respondeu dentro de 300 segundos. O Servidor nao sera iniciado para evitar falhas de autenticacao e consultas.');
           sistemaIniciando = false;
           sistemaParado = true;
           setInterval(verificarAtualizacao, POLL_MS);
