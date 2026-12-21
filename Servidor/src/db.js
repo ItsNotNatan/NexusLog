@@ -21,6 +21,11 @@ const { performance } = require('perf_hooks');
 // Diagnostico leve de consultas: acumula tempos por colecao/operação em memoria.
 // Nenhum filtro, parametro ou conteudo dos registros e armazenado nos metricas.
 const metricasConsultas = new Map();
+// Leituras exatamente iguais que chegam enquanto a primeira ainda esta em
+// andamento compartilham a mesma consulta. O resultado nao fica em cache:
+// assim que a Promise termina, a proxima chamada volta ao PocketBase.
+const leiturasEmAndamento = new Map();
+const metricasLeiturasCompartilhadas = { total: 0, porColecao: new Map() };
 const LIMIAR_CONSULTA_LENTA_MS = (() => {
   const valor = Number(process.env.DB_SLOW_QUERY_MS || 500);
   return Number.isFinite(valor) && valor >= 0 ? valor : 500;
@@ -110,7 +115,91 @@ function obterMetricasConsultas() {
     totalChamadas: consultas.reduce((total, item) => total + item.chamadas, 0),
     totalErros: consultas.reduce((total, item) => total + item.erros, 0),
     consultas,
+    // Chamadas logicas que foram atendidas por uma leitura ja em andamento.
+    // Isso ajuda a distinguir repeticao simultanea de consultas distintas.
+    leiturasCompartilhadas: {
+      total: metricasLeiturasCompartilhadas.total,
+      porColecao: Object.fromEntries(
+        [...metricasLeiturasCompartilhadas.porColecao.entries()].sort((a, b) => a[0].localeCompare(b[0]))
+      ),
+    },
   };
+}
+
+// Serializacao deterministica para identificar chamadas equivalentes sem
+// guardar filtros, parametros ou valores das consultas nas metricas.
+function serializarChaveConsulta(valor, vistos = new WeakSet()) {
+  if (valor === null) return 'null';
+  const tipo = typeof valor;
+  if (tipo === 'string') return JSON.stringify(valor);
+  if (tipo === 'number' || tipo === 'boolean') return String(valor);
+  if (tipo === 'undefined') return 'undefined';
+  if (tipo === 'function' || tipo === 'symbol' || tipo === 'bigint') return null;
+  if (valor instanceof Date) return JSON.stringify(valor.toISOString());
+  if (Array.isArray(valor)) {
+    const partes = valor.map((item) => serializarChaveConsulta(item, vistos));
+    return partes.some((item) => item === null) ? null : `[${partes.join(',')}]`;
+  }
+  if (tipo === 'object') {
+    if (vistos.has(valor)) return null;
+    vistos.add(valor);
+    const chaves = Object.keys(valor).sort();
+    const partes = [];
+    for (const chave of chaves) {
+      const parte = serializarChaveConsulta(valor[chave], vistos);
+      if (parte === null) return null;
+      partes.push(`${JSON.stringify(chave)}:${parte}`);
+    }
+    vistos.delete(valor);
+    return `{${partes.join(',')}}`;
+  }
+  return null;
+}
+
+// Copia apenas o invólucro e os registros de primeiro nivel, preservando o
+// prototipo do RecordModel do PocketBase. Evita que duas telas alterem o mesmo
+// array/objeto ao receberem uma leitura compartilhada.
+function copiarRegistroLeitura(registro) {
+  if (!registro || typeof registro !== 'object') return registro;
+  const copia = Object.assign(Object.create(Object.getPrototypeOf(registro)), registro);
+  for (const chave of Object.keys(copia)) {
+    const valor = copia[chave];
+    if (Array.isArray(valor)) copia[chave] = valor.slice();
+    else if (valor && typeof valor === 'object' && Object.getPrototypeOf(valor) === Object.prototype) {
+      copia[chave] = { ...valor };
+    }
+  }
+  return copia;
+}
+
+function copiarResultadoLeitura(resultado) {
+  if (Array.isArray(resultado)) return resultado.map(copiarRegistroLeitura);
+  if (resultado && typeof resultado === 'object' && Array.isArray(resultado.items)) {
+    const copia = copiarRegistroLeitura(resultado);
+    copia.items = resultado.items.map(copiarRegistroLeitura);
+    return copia;
+  }
+  return copiarRegistroLeitura(resultado);
+}
+
+async function executarLeituraCompartilhada(chave, colecao, tarefa) {
+  const existente = leiturasEmAndamento.get(chave);
+  if (existente) {
+    metricasLeiturasCompartilhadas.total += 1;
+    metricasLeiturasCompartilhadas.porColecao.set(
+      colecao,
+      (metricasLeiturasCompartilhadas.porColecao.get(colecao) || 0) + 1
+    );
+    return copiarResultadoLeitura(await existente);
+  }
+
+  const promessa = Promise.resolve().then(tarefa);
+  leiturasEmAndamento.set(chave, promessa);
+  try {
+    return copiarResultadoLeitura(await promessa);
+  } finally {
+    if (leiturasEmAndamento.get(chave) === promessa) leiturasEmAndamento.delete(chave);
+  }
 }
 
 // ----------------------------------------------------------------- filtros
@@ -138,9 +227,18 @@ const txt = (valor) => (valor === '' || valor === undefined ? null : valor);
 
 // --------------------------------------------------------------- consultas
 // Lista tudo que casa com o filtro (o PocketBase pagina sozinho de 500 em 500).
+// Leituras idênticas simultaneas compartilham a chamada, sem cache apos a resposta.
 async function listar(colecao, opcoes = {}) {
-  return medirConsulta(colecao, 'listar', () =>
-    pb.collection(colecao).getFullList({ batch: 500, ...opcoes })
+  const parametros = { batch: 500, ...opcoes };
+  const serializado = serializarChaveConsulta(parametros);
+  if (serializado === null) {
+    return medirConsulta(colecao, 'listar', () =>
+      pb.collection(colecao).getFullList(parametros)
+    );
+  }
+  const chave = `listar:${colecao}:${serializado}`;
+  return executarLeituraCompartilhada(chave, colecao, () =>
+    medirConsulta(colecao, 'listar', () => pb.collection(colecao).getFullList(parametros))
   );
 }
 
@@ -179,8 +277,15 @@ async function listarPaginadoConcorrente(colecao, opcoes = {}, porPagina = 1000,
 
 // Uma pagina só, com o total - equivalente ao .range() + { count: 'exact' }.
 async function pagina(colecao, page, porPagina, opcoes = {}) {
-  return medirConsulta(colecao, 'pagina', () =>
-    pb.collection(colecao).getList(page, porPagina, opcoes)
+  const serializado = serializarChaveConsulta({ page, porPagina, opcoes });
+  if (serializado === null) {
+    return medirConsulta(colecao, 'pagina', () =>
+      pb.collection(colecao).getList(page, porPagina, opcoes)
+    );
+  }
+  const chave = `pagina:${colecao}:${serializado}`;
+  return executarLeituraCompartilhada(chave, colecao, () =>
+    medirConsulta(colecao, 'pagina', () => pb.collection(colecao).getList(page, porPagina, opcoes))
   );
 }
 
