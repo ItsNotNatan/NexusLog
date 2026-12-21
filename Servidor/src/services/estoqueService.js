@@ -194,6 +194,9 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
       crossdockSolicitacoesSemNF: 0,
       crossdockSolicitacoesSemPedido: 0,
       crossdockPedidosViaNotasFiscais: 0,
+      crossdockParesUsandoPedidoDaNota: 0,
+      crossdockParesUsandoPedidoDaSolicitacao: 0,
+      crossdockNotasComPedidoDivergenteSolicitacao: 0,
       crossdockNFsEncontradasNoEstoque: 0,
       crossdockPedidosEncontradosNoEstoque: 0,
       crossdockParesEncontradosSemFilial: 0,
@@ -328,6 +331,9 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
     const nfs = new Set();
     const pedidos = new Set();
     const pares = new Map();
+    const paresUsandoPedidoDaNota = new Set();
+    const paresUsandoPedidoDaSolicitacao = new Set();
+    const notasComPedidoDivergenteSolicitacao = new Set();
 
     const adicionarPar = (nfValor, pedidoValor) => {
       const nf = normalizarIdentificador(nfValor);
@@ -356,13 +362,23 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
       adicionarValorUnico(pedidos, item.documento_compras);
     }
 
-    // Primeiro, usamos o par explícito da nota fiscal. Se doc_compras estiver
-    // vazio nela, o documento da solicitação permanece como fonte prioritária.
+    // O pedido gravado na própria nota fiscal é a associação mais específica
+    // para aquela NF. O documento geral da solicitação só é fallback quando
+    // a nota não informa doc_compras; inverter essa prioridade cruza NF/PO
+    // quando uma solicitação possui várias notas ou pedidos.
     for (const nota of notas) {
       const nf = normalizarIdentificador(nota.numero_nf);
       const pedidoNota = normalizarIdentificador(nota.doc_compras);
-      const pedido = pedidoSolicitacao || pedidoNota;
-      if (nf && pedido) adicionarPar(nf, pedido);
+      const pedido = pedidoNota || pedidoSolicitacao;
+      if (nf && pedido) {
+        const chave = chaveEstoqueCrossdock(solicitacao.filial_origem_id, nf, pedido);
+        adicionarPar(nf, pedido);
+        if (pedidoNota) paresUsandoPedidoDaNota.add(chave);
+        else if (pedidoSolicitacao) paresUsandoPedidoDaSolicitacao.add(chave);
+        if (pedidoNota && pedidoSolicitacao && pedidoNota !== pedidoSolicitacao) {
+          notasComPedidoDivergenteSolicitacao.add(nf);
+        }
+      }
     }
 
     // Os itens podem carregar NF/PO individual. Quando um campo está vazio,
@@ -376,7 +392,9 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
       const pedidoItem = normalizarIdentificador(item.documento_compras);
       const pedidoNota = normalizarIdentificador(notaCorrespondente && notaCorrespondente.doc_compras);
       const pedidoUnico = pedidos.size === 1 ? [...pedidos][0] : '';
-      const pedido = pedidoSolicitacao || pedidoItem || pedidoNota || pedidoUnico;
+      // Prioridade: PO explícito no item, PO da nota correspondente à NF,
+      // PO geral da solicitação e, por último, uma única opção inequívoca.
+      const pedido = pedidoItem || pedidoNota || pedidoSolicitacao || pedidoUnico;
       if (nf && pedido) adicionarPar(nf, pedido);
     }
 
@@ -395,6 +413,9 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
       if (!pedidoSolicitacao && notas.some((nota) => normalizarIdentificador(nota.doc_compras))) {
         diagnostico.crossdockPedidosViaNotasFiscais += 1;
       }
+      diagnostico.crossdockParesUsandoPedidoDaNota += paresUsandoPedidoDaNota.size;
+      diagnostico.crossdockParesUsandoPedidoDaSolicitacao += paresUsandoPedidoDaSolicitacao.size;
+      diagnostico.crossdockNotasComPedidoDivergenteSolicitacao += notasComPedidoDivergenteSolicitacao.size;
     }
 
     dadosCrossdockPorId.set(id, {
@@ -553,7 +574,9 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
       // Se a mesma NF estiver ligada a mais de um pedido, não escolhemos um
       // arbitrariamente: exige-se o PO no item/solicitação ou uma única opção.
       const pedidoNota = pedidosDasNotas.length === 1 ? pedidosDasNotas[0] : '';
-      const pedido = dadosCrossdock.pedidoSolicitacao || pedidoItem || pedidoNota ||
+      // Mantem a mesma precedencia usada na montagem das chaves: item, nota,
+      // solicitacao e somente depois uma opcao global inequivoca.
+      const pedido = pedidoItem || pedidoNota || dadosCrossdock.pedidoSolicitacao ||
         ((dadosCrossdock.pedidos || []).length === 1 ? dadosCrossdock.pedidos[0] : '');
 
       let parEscolhido = null;
@@ -652,6 +675,9 @@ const listarEstoqueGeral = async (filial = '', incluirZerados = false) => {
       crossdockSolicitacoesSemNF: 0,
       crossdockSolicitacoesSemPedido: 0,
       crossdockPedidosViaNotasFiscais: 0,
+      crossdockParesUsandoPedidoDaNota: 0,
+      crossdockParesUsandoPedidoDaSolicitacao: 0,
+      crossdockNotasComPedidoDivergenteSolicitacao: 0,
       crossdockNFsEncontradasNoEstoque: 0,
       crossdockPedidosEncontradosNoEstoque: 0,
       crossdockParesEncontradosSemFilial: 0,
