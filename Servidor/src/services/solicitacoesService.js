@@ -1138,13 +1138,45 @@ const atualizarStatus = async (id, statusRecebido, motivoRecusa, numeroPL) =>
               .filter((s) => s.tipo === 'Crossdocking' && (s.status === 'Pendente' || s.status === 'Em Separação' || s.status === 'Concluído'))
               .sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
 
+            // Reaproveita as notas ja carregadas para localizar os candidatos.
+            // O comportamento equivale ao db.um antigo: mantemos a primeira NF
+            // encontrada para cada solicitacao, respeitando a ordem retornada.
+            const notaFiscalPorSolicitacao = new Map();
+            for (const nota of notasCandidatas) {
+              const solicitacaoId = String(nota.solicitacao_id || '');
+              if (solicitacaoId && !notaFiscalPorSolicitacao.has(solicitacaoId)) {
+                notaFiscalPorSolicitacao.set(solicitacaoId, nota);
+              }
+            }
+
+            // Antes eram feitas duas consultas dentro de cada iteracao do loop
+            // (uma para a NF e outra para os itens). Agora buscamos os itens de
+            // todos os Crossdockings elegiveis em lotes e agrupamos em memoria.
+            // Nenhum item ou Crossdocking e descartado; o loop abaixo continua
+            // processando na mesma ordem cronologica e com as mesmas regras.
+            const idsCrossdockingsParaVincular = crossdockingsAlvo
+              .filter((cross) => !(cross.observacoes && cross.observacoes.includes('[NF VINCULADA]')))
+              .map((cross) => cross.id);
+
+            const itensCrossdockings = idsCrossdockingsParaVincular.length > 0
+              ? await db.listarPorIds('solicitacoes_itens', 'solicitacao_id', idsCrossdockingsParaVincular, {
+                  fields: 'id,solicitacao_id,estoque_id,desenho_sap_manual,documento_compras,quantidade_solicitada,part_number_manual,fabricante,descricao_manual,valor_unitario_manual,fornecedor,referencia,nf_entrada,wbs_element,nome_projeto,centro,deposito,alocacao,unidade_medida_manual',
+                })
+              : [];
+
+            const itensPorSolicitacao = new Map();
+            for (const item of itensCrossdockings) {
+              const solicitacaoId = String(item.solicitacao_id || '');
+              if (!solicitacaoId) continue;
+              if (!itensPorSolicitacao.has(solicitacaoId)) itensPorSolicitacao.set(solicitacaoId, []);
+              itensPorSolicitacao.get(solicitacaoId).push(item);
+            }
+
             for (const cross of crossdockingsAlvo) {
               if (cross.observacoes && cross.observacoes.includes('[NF VINCULADA]')) continue;
 
-              const nfRec = await db.um('notas_fiscais', db.f('solicitacao_id = {:sid}', { sid: cross.id }));
-              const itensPedidosCross = await db.listar('solicitacoes_itens', {
-                filter: db.f('solicitacao_id = {:sid}', { sid: cross.id }),
-              });
+              const nfRec = notaFiscalPorSolicitacao.get(String(cross.id)) || null;
+              const itensPedidosCross = itensPorSolicitacao.get(String(cross.id)) || [];
 
               const nfCrossLimpa =
                 normalizarIdentificador(nfRec && nfRec.numero_nf) ||
