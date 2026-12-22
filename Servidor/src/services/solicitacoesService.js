@@ -461,8 +461,14 @@ const listarSolicitacoes = async (page = 1, limit = 10, busca = '', tipo = '', f
   const [itens, anexos, packingLists, notasFiscais] = await Promise.all([
     db.listarPorIds('solicitacoes_itens', 'solicitacao_id', ids, opcoesItens),
     db.listarPorIds('anexos', 'solicitacao_id', ids, opcoesAnexos),
-    db.listarPorIds('packing_lists', 'solicitacao_id', ids),
-    db.listarPorIds('notas_fiscais', 'solicitacao_id', ids),
+    // Na listagem, apenas o numero da PL e utilizado para montar a resposta.
+    db.listarPorIds('packing_lists', 'solicitacao_id', ids, {
+      fields: 'id,solicitacao_id,numero_pl',
+    }),
+    // Na listagem, apenas o numero da NF e utilizado para montar a resposta.
+    db.listarPorIds('notas_fiscais', 'solicitacao_id', ids, {
+      fields: 'id,solicitacao_id,numero_nf',
+    }),
   ]);
 
   const agrupar = (lista) => {
