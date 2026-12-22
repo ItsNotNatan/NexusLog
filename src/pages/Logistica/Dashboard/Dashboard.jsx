@@ -15,6 +15,14 @@ import { apiFetch, urlDoServidor } from '../../../services/api';
 import { AuthContext } from '../../../contexts/AuthContext';
 import { io } from 'socket.io-client';
 
+const TIPOS_IGNORADOS_DASHBOARD = new Set([
+  'Crossdocking',
+  'Nota Fiscal',
+  'Reintegracao',
+  'Reintegração',
+  'Cancelado'
+]);
+
 const parseDataBackend = (dataStr) => {
   if (!dataStr || typeof dataStr !== 'string') return null;
   
@@ -74,28 +82,36 @@ export default function Dashboard() {
   // 1. BUSCA DE DADOS (COM REFRESH SILENCIOSO PARA O SOCKET)
   // ---------------------------------------------------------------------------
   useEffect(() => {
+    let ativo = true;
+    let timerSocket = null;
+    let buscaEmAndamento = false;
+    let buscaPendente = false;
+
     const buscarDados = async (silencioso = false) => {
+      if (buscaEmAndamento) {
+        buscaPendente = true;
+        return;
+      }
+
+      buscaEmAndamento = true;
+
       try {
-        if (!silencioso) setCarregando(true);
+        if (!silencioso && ativo) setCarregando(true);
 
         const filtroFilial = estoqueAtual && estoqueAtual !== 'TODOS' ? `&filial=${estoqueAtual}` : '';
         const resultado = await apiFetch(`/solicitacoes/listar?limit=1000${filtroFilial}`);
 
-        if (resultado?.sucesso && Array.isArray(resultado.dados)) {
-          
-          // ✨ EXCLUSÃO COMPLETA DOS TIPOS INDESEJADOS
-          const tiposIgnorados = ['Crossdocking', 'Nota Fiscal', 'Reintegracao', 'Reintegração', 'Cancelado'];
-          
+        if (ativo && resultado?.sucesso && Array.isArray(resultado.dados)) {
           const dadosValidos = resultado.dados.filter(item => {
             const tipo = item.tipo || '';
             const status = item.status || '';
-            if (status === 'Cancelado' || tipo === 'Cancelado') return false;
-            if (tiposIgnorados.includes(tipo)) return false;
-            return true;
+            return status !== 'Cancelado'
+              && tipo !== 'Cancelado'
+              && !TIPOS_IGNORADOS_DASHBOARD.has(tipo);
           });
 
           const dadosFormatados = dadosValidos.map((item) => {
-            let prefixo = "PS"; 
+            let prefixo = "PS";
             if (item.tipo === "Crossdocking") prefixo = "CD";
             else if (item.tipo === "Nota Fiscal") prefixo = "NF";
             else if (item.tipo === "Transferencia WBS") prefixo = "TR";
@@ -127,28 +143,50 @@ export default function Dashboard() {
               dataFinalizacaoISO: item.dataFinalizacaoISO || item.updated_at
             };
           });
-          
+
           setDadosTabela(dadosFormatados);
         }
       } catch (error) {
         console.error("Erro ao carregar os dados do Dashboard:", error?.message || error);
       } finally {
-        if (!silencioso) setCarregando(false);
+        buscaEmAndamento = false;
+        if (!silencioso && ativo) setCarregando(false);
+
+        if (ativo && buscaPendente) {
+          buscaPendente = false;
+          timerSocket = setTimeout(() => {
+            timerSocket = null;
+            buscarDados(true);
+          }, 100);
+        }
       }
+    };
+
+    const agendarAtualizacaoSocket = () => {
+      if (timerSocket) clearTimeout(timerSocket);
+      timerSocket = setTimeout(() => {
+        timerSocket = null;
+        buscarDados(true);
+      }, 300);
     };
 
     buscarDados();
 
     const SOCKET_URL = urlDoServidor();
     const socket = io(SOCKET_URL, { transports: ['websocket', 'polling'] });
-    
+
     socket.on('solicitacoes_atualizadas', () => {
+      if (!ativo) return;
       console.log('⚡ Dashboard: Novo status ou pedido detetado! Atualizando métricas...');
-      buscarDados(true); 
+      agendarAtualizacaoSocket();
     });
 
-    return () => socket.disconnect();
-  }, [estoqueAtual]); 
+    return () => {
+      ativo = false;
+      if (timerSocket) clearTimeout(timerSocket);
+      socket.disconnect();
+    };
+  }, [estoqueAtual]);
 
   // ---------------------------------------------------------------------------
   // 2. CRONÓMETRO GLOBAL QUE RODA A CADA SEGUNDO
@@ -163,7 +201,7 @@ export default function Dashboard() {
   // ---------------------------------------------------------------------------
   // 3. ✨ A MATEMÁTICA DAS CORES DO SLA
   // ---------------------------------------------------------------------------
-  const calcularTempoRestante = (item, agora) => {
+  const calcularTempoRestante = (item, agora, datasPrecalculadas) => {
     const { criacaoPlRaw, prazoFinalizacao, status, tipo, dataSolicitacao, dataFinalizacaoISO, dataEntrega } = item;
 
     if (status === 'Cancelado' || status === 'Recusado') {
@@ -182,11 +220,15 @@ export default function Dashboard() {
       return { texto: 'Aguardando Aprovação', cor: 'neutro', dentroTarget: null };
     }
 
-    let dataLimite = parseDataBackend(prazoFinalizacao);
+    let dataLimite = datasPrecalculadas
+      ? datasPrecalculadas.prazoFinalizacao
+      : parseDataBackend(prazoFinalizacao);
     const prazoTargetMs = 3 * 24 * 60 * 60 * 1000; 
     
     if (!dataLimite) {
-      const dataAprovacaoPL = parseDataBackend(criacaoPlRaw) || parseDataBackend(dataSolicitacao);
+      const dataAprovacaoPL = datasPrecalculadas
+        ? (datasPrecalculadas.criacaoPl || datasPrecalculadas.dataSolicitacao)
+        : (parseDataBackend(criacaoPlRaw) || parseDataBackend(dataSolicitacao));
       if (dataAprovacaoPL && !isNaN(dataAprovacaoPL.getTime())) {
         dataLimite = new Date(dataAprovacaoPL.getTime() + prazoTargetMs);
       }
@@ -198,7 +240,9 @@ export default function Dashboard() {
 
     let dataReferenciaFim = agora;
     if (status === 'Concluído') {
-       dataReferenciaFim = parseDataBackend(dataEntrega) || parseDataBackend(dataFinalizacaoISO) || agora;
+       dataReferenciaFim = datasPrecalculadas
+         ? (datasPrecalculadas.dataEntrega || datasPrecalculadas.dataFinalizacaoISO || agora)
+         : (parseDataBackend(dataEntrega) || parseDataBackend(dataFinalizacaoISO) || agora);
        const cumpriuTarget = dataReferenciaFim.getTime() <= dataLimite.getTime();
        return { texto: 'Entregue', cor: 'neutro', dentroTarget: cumpriuTarget };
     }
@@ -237,67 +281,111 @@ export default function Dashboard() {
     }
   };
 
-  const { 
-    dadosTabelaAoVivo, 
-    dentroTargetCount, 
-    foraTargetCount, 
+  // As datas são interpretadas apenas quando os dados mudam, não a cada segundo do SLA.
+  const dadosTabelaComDatas = useMemo(() => dadosTabela.map((item) => ({
+    item,
+    datas: {
+      criacaoPl: parseDataBackend(item.criacaoPlRaw),
+      prazoFinalizacao: parseDataBackend(item.prazoFinalizacao),
+      dataSolicitacao: parseDataBackend(item.dataSolicitacao),
+      dataEntrega: parseDataBackend(item.dataEntrega),
+      dataFinalizacaoISO: parseDataBackend(item.dataFinalizacaoISO),
+      dataMes: parseDataBackend(item.criacaoPlRaw || item.dataSolicitacao)
+    }
+  })), [dadosTabela]);
+
+  const {
+    dadosTabelaAoVivo,
+    dentroTargetCount,
+    foraTargetCount,
     totalAvaliados,
     totalFinalizados,
     totalRecusados,
     totalEmAndamento,
+    totalPendentes,
     ultimosMeses,
     dadosGraficoLinha
   } = useMemo(() => {
-    const aoVivo = dadosTabela.map(item => {
-      const contagemAoVivo = calcularTempoRestante(item, tempoAtual);
-      return {
+    const aoVivo = [];
+    let dentroCount = 0;
+    let foraCount = 0;
+    let totalAv = 0;
+    let finalizados = 0;
+    let recusados = 0;
+    let emAndamento = 0;
+    let pendentes = 0;
+
+    const nomesMeses = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
+    const hoje = new Date();
+    const mesesBase = [];
+    const estatisticasPorMes = new Map();
+
+    for (let i = 5; i >= 0; i--) {
+      const dataMes = new Date(hoje.getFullYear(), hoje.getMonth() - i, 1);
+      const mesNum = dataMes.getMonth();
+      const ano = dataMes.getFullYear();
+      const chave = `${ano}-${mesNum}`;
+
+      mesesBase.push({ chave, mesNum, ano });
+      estatisticasPorMes.set(chave, { totalMes: 0, dentroMes: 0 });
+    }
+
+    for (const registro of dadosTabelaComDatas) {
+      const { item, datas } = registro;
+      const contagemAoVivo = calcularTempoRestante(item, tempoAtual, datas);
+
+      aoVivo.push({
         ...item,
         contagem: contagemAoVivo.texto,
         contagemStatus: contagemAoVivo.cor,
         dentroTarget: contagemAoVivo.dentroTarget
-      };
-    });
-
-    const solicitacoesAvaliadas = aoVivo.filter(i => i.dentroTarget !== null);
-    const dentroCount = solicitacoesAvaliadas.filter(i => i.dentroTarget === true).length;
-    const foraCount = solicitacoesAvaliadas.filter(i => i.dentroTarget === false).length;
-    const totalAv = solicitacoesAvaliadas.length;
-
-    const finalizados = dadosTabela.filter(i => i.status === 'Concluído').length;
-    const recusados = dadosTabela.filter(i => i.status === 'Recusado' || i.status === 'Cancelado').length;
-    const emAndamento = dadosTabela.filter(i => i.status === 'Em Separação').length;
-
-    const nomesMeses = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
-    const hoje = new Date();
-    const meses = [];
-
-    for (let i = 5; i >= 0; i--) {
-      const d = new Date(hoje.getFullYear(), hoje.getMonth() - i, 1);
-      const mesNum = d.getMonth();
-      const ano = d.getFullYear();
-
-      const itensDoMes = aoVivo.filter(item => {
-        const dt = parseDataBackend(item.criacaoPlRaw || item.dataSolicitacao);
-        return dt && dt.getMonth() === mesNum && dt.getFullYear() === ano && item.dentroTarget !== null;
       });
 
-      const totalMes = itensDoMes.length;
-      const dentroMes = itensDoMes.filter(item => item.dentroTarget === true).length;
+      if (item.status === 'Pendente') pendentes += 1;
+      if (item.status === 'Concluído') finalizados += 1;
+      if (item.status === 'Recusado' || item.status === 'Cancelado') recusados += 1;
+      if (item.status === 'Em Separação') emAndamento += 1;
+
+      if (contagemAoVivo.dentroTarget !== null) {
+        totalAv += 1;
+        if (contagemAoVivo.dentroTarget === true) dentroCount += 1;
+        else if (contagemAoVivo.dentroTarget === false) foraCount += 1;
+
+        const dataMes = datas.dataMes;
+        if (dataMes) {
+          const chaveMes = `${dataMes.getFullYear()}-${dataMes.getMonth()}`;
+          const estatisticas = estatisticasPorMes.get(chaveMes);
+          if (estatisticas) {
+            estatisticas.totalMes += 1;
+            if (contagemAoVivo.dentroTarget === true) estatisticas.dentroMes += 1;
+          }
+        }
+      }
+    }
+
+    const meses = mesesBase.map(({ chave, mesNum, ano }) => {
+      const estatisticas = estatisticasPorMes.get(chave);
+      const totalMes = estatisticas.totalMes;
+      const dentroMes = estatisticas.dentroMes;
       const pctDentro = totalMes > 0 ? Math.round((dentroMes / totalMes) * 100) : null;
       const pctFora = pctDentro !== null ? 100 - pctDentro : null;
 
-      meses.push({ 
+      return {
         rotulo: `${nomesMeses[mesNum]}/${String(ano).slice(-2)}`,
-        mesNum, ano, totalMes, pctDentro, pctFora
-      });
-    }
+        mesNum,
+        ano,
+        totalMes,
+        pctDentro,
+        pctFora
+      };
+    });
 
     const larguraPlot = 100;
     const passoX = meses.length > 1 ? larguraPlot / (meses.length - 1) : 0;
-    const pontosDentro = meses.map((m, idx) => {
-      const x = idx * passoX;
-      const y = m.pctDentro !== null ? 100 - m.pctDentro : null;
-      return { x, y, val: m.pctDentro };
+    const pontosDentro = meses.map((mes, indice) => {
+      const x = indice * passoX;
+      const y = mes.pctDentro !== null ? 100 - mes.pctDentro : null;
+      return { x, y, val: mes.pctDentro };
     });
 
     return {
@@ -308,10 +396,11 @@ export default function Dashboard() {
       totalFinalizados: finalizados,
       totalRecusados: recusados,
       totalEmAndamento: emAndamento,
+      totalPendentes: pendentes,
       ultimosMeses: meses,
       dadosGraficoLinha: pontosDentro
     };
-  }, [dadosTabela, tempoAtual]);
+  }, [dadosTabelaComDatas, tempoAtual]);
 
   const maxStatusCount = Math.max(totalFinalizados, totalRecusados, totalEmAndamento, 1);
   const alturaVerde = `${(totalFinalizados / maxStatusCount) * 100}%`;
@@ -359,7 +448,7 @@ export default function Dashboard() {
             <div className="icon-wrapper icon-orange"><Clock size={22} /></div>
           </div>
           <p className="card-value value-orange">
-            {carregando ? '-' : dadosTabela.filter(i => i.status === 'Pendente').length}
+            {carregando ? '-' : totalPendentes}
           </p>
           <p className="card-description">Pendentes na fila</p>
         </div>
