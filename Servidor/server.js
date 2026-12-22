@@ -163,6 +163,10 @@ app.use(cors({
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
+// Associa as consultas do PocketBase ao template da rota Express que as gerou.
+// Fica antes das rotas para cobrir todos os modulos sem alterar controllers.
+app.use('/api', db.middlewareContextoRequisicao);
+
 // =================================================================
 // 🔗 ROTAS DA API
 // =================================================================
