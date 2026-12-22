@@ -2,7 +2,7 @@
 // ARQUIVO: src/pages/Logistica/Traceabilly/Traceabilly.jsx
 // DESCRIÇÃO: Histórico de Movimentações com Cruzamento de Dados e Exportação Excel
 // =================================================================
-import React, { useState, useEffect, useContext } from 'react';
+import React, { useState, useEffect, useContext, useMemo } from 'react';
 import { Search, Loader2, Archive, Calendar, User, Box, ArrowUpRight, ArrowRightLeft, ArrowDownLeft, XCircle, FileText, X, ChevronLeft, ChevronRight, Filter, RotateCcw, Activity, Download } from 'lucide-react';
 import { AuthContext } from '../../../contexts/AuthContext';
 import { useAlert } from '../../../contexts/AlertContext';
@@ -11,8 +11,7 @@ import PaginacaoTabela from "../../../components/PaginacaoTabela/PaginacaoTabela
 import FiltroTraceabillyModal from "../../../components/FiltroTraceabillyModal/FiltroTraceabillyModal";
 import './Traceabilly.css';
 
-// ✨ IMPORTAÇÕES PARA EXPORTAR O EXCEL FORMATADO
-import ExcelJS from 'exceljs';
+// A biblioteca ExcelJS é carregada sob demanda, somente quando a exportação é solicitada.
 import { saveAs } from 'file-saver';
 
 // ✨ FUNÇÃO "LIMPA-NEVE" (Destrói traços e "null", forçando a busca do valor correto)
@@ -101,110 +100,168 @@ export default function Traceabilly({ perfil }) {
   };
 
   useEffect(() => {
+    let ativo = true;
+
     const buscarHistorico = async () => {
       try {
         setCarregando(true);
-        
-        const urlEstoque = estoqueAtual === 'TODOS' ? '/estoque/listar?rastreabilidade=true' : `/estoque/listar?filial_id=${estoqueAtual}&rastreabilidade=true`;
-        const resEstoque = await apiFetch(urlEstoque);
-        
-        const urlSol = estoqueAtual === 'TODOS' ? '?limit=1000' : `?filial=${estoqueAtual}&limit=1000`;
-        const resSol = await apiFetch(`/solicitacoes/listar${urlSol}`);
-        
-        if (resEstoque.sucesso && resSol.sucesso) {
-          // ✨ NOVO: Mapa de Estoque Completo para Puxar Referências, Fornecedor e NFs perdidas
-          const mapEstoque = new Map(resEstoque.dados.map(e => [e.id, e]));
-          
-          const itensZerados = resEstoque.dados.filter(e => e.status === 'Zerado' || e.quantidade_disponivel <= 0);
-          const setIdsZerados = new Set(itensZerados.map(e => e.id));
 
-          const movimentos = resSol.dados.filter(sol => 
-            ['Em Separação', 'Concluído', 'Reintegrado', 'Cancelado'].includes(sol.status)
-          );
+        const urlEstoque = estoqueAtual === 'TODOS'
+          ? '/estoque/listar?rastreabilidade=true'
+          : `/estoque/listar?filial_id=${estoqueAtual}&rastreabilidade=true`;
+
+        const urlSol = estoqueAtual === 'TODOS'
+          ? '?limit=1000'
+          : `?filial=${estoqueAtual}&limit=1000`;
+
+        // As duas fontes são independentes; buscar em paralelo reduz a espera inicial.
+        const [resEstoque, resSol] = await Promise.all([
+          apiFetch(urlEstoque),
+          apiFetch(`/solicitacoes/listar${urlSol}`)
+        ]);
+
+        if (!ativo) return;
+
+        if (
+          resEstoque?.sucesso &&
+          resSol?.sucesso &&
+          Array.isArray(resEstoque.dados) &&
+          Array.isArray(resSol.dados)
+        ) {
+          const mapEstoque = new Map();
+          const setIdsZerados = new Set();
+
+          // Monta o índice e identifica saldos zerados em uma única passagem.
+          for (const registro of resEstoque.dados) {
+            mapEstoque.set(registro.id, registro);
+            if (registro.status === 'Zerado' || registro.quantidade_disponivel <= 0) {
+              setIdsZerados.add(registro.id);
+            }
+          }
 
           const itemsList = [];
-          movimentos.forEach(sol => {
-            if (sol.itens && sol.itens.length > 0) {
-              sol.itens.forEach(it => {
-                if (it.estoque_id && setIdsZerados.has(it.estoque_id)) {
-                  
-                  // ✨ BUSCA A RAIZ FÍSICA PARA COMPLETAR DADOS
-                  const itemFisico = mapEstoque.get(it.estoque_id) || {};
-                  
-                  const isEntrada = sol.tipo === 'Entrada' || sol.tipo === 'Reintegracao' || sol.tipo === 'Reintegração';
-                  
-                  // ✨ GARANTE A NOTA FISCAL, REFERÊNCIA, FORNECEDOR E PART NUMBER (Cruza com o físico se não existir)
-                  const notaFiscalFinal = obterValorSeguroTexto(it.nf_entrada || it.nfEntrada || it.nf, itemFisico.nf_entrada) === '-' && sol.nfCrossdocking ? sol.nfCrossdocking : obterValorSeguroTexto(it.nf_entrada || it.nfEntrada || it.nf, itemFisico.nf_entrada);
-                  const refFinal = obterValorSeguroTexto(it.referencia, itemFisico.referencia);
-                  const fornecedorFinal = obterValorSeguroTexto(it.fornecedor, itemFisico.fornecedor); // ✨ EXTRAÍDO FORNECEDOR
-                  
-                  const sapFinal = obterValorSeguroTexto(it.desenho_sap_manual || it.desenho_sap, itemFisico.desenho_sap);
-                  const pnFinal = obterValorSeguroTexto(it.part_number_manual || it.part_number, itemFisico.part_number);
-                  
-                  let descFinal = obterValorSeguroTexto(it.descricao_manual || it.descricao, itemFisico.descricao);
-                  if (descFinal === '-') descFinal = 'Sem descrição';
+          const statusHistorico = new Set([
+            'Em Separação',
+            'Concluído',
+            'Reintegrado',
+            'Cancelado'
+          ]);
 
-                  const unidFinal = obterValorSeguroTexto(it.unidade_medida_manual, itemFisico.unidade_medida) === '-' 
-                    ? 'Un' 
-                    : obterValorSeguroTexto(it.unidade_medida_manual, itemFisico.unidade_medida);
-
-                  const alocFinal = obterValorSeguroTexto(it.alocacao, itemFisico.alocacao) !== '-' 
-                    ? obterValorSeguroTexto(it.alocacao, itemFisico.alocacao) 
-                    : (sol.tipo || '-');
-
-                  itemsList.push({
-                    idUnico: `${sol.id}-${it.id}`,
-                    idItem: it.id, 
-                    estoqueId: it.estoque_id, 
-                    tipoOriginal: sol.tipo, 
-                    desenhoSAP: sapFinal,
-                    partNumber: pnFinal,
-                    fornecedor: fornecedorFinal, // ✨ GUARDADO NO ESTADO
-                    descricao: descFinal,
-                    referencia: refFinal, 
-                    nfEntrada: notaFiscalFinal,
-                    bsSaida: sol.pl || '-', 
-                    solicitacao: sol.ps || '-',
-                    solicitante: sol.solicitante || '-',
-                    alocacao: alocFinal,
-                    
-                    isEntrada,
-                    qtdMovimentada: Number(it.quantidade_solicitada || 0),
-                    unidadeMedida: unidFinal,
-                    
-                    wbs: sol.wbs || '-',
-                    dataSaida: formatarData(sol.dataFinalizacaoISO || sol.dataCriacaoISO),
-                    dataSort: new Date(sol.dataFinalizacaoISO || sol.dataCriacaoISO).getTime()
-                  });
-                }
-              });
+          // Evita criar um array intermediário com todos os movimentos aprovados.
+          for (const sol of resSol.dados) {
+            if (!statusHistorico.has(sol.status) || !Array.isArray(sol.itens) || sol.itens.length === 0) {
+              continue;
             }
-          });
+
+            for (const it of sol.itens) {
+              if (!it.estoque_id || !setIdsZerados.has(it.estoque_id)) continue;
+
+              // Consulta O(1) à raiz física já indexada.
+              const itemFisico = mapEstoque.get(it.estoque_id) || {};
+              const isEntrada = sol.tipo === 'Entrada' || sol.tipo === 'Reintegracao' || sol.tipo === 'Reintegração';
+
+              const notaFiscalItem = it.nf_entrada || it.nfEntrada || it.nf;
+              const notaFiscalBase = obterValorSeguroTexto(notaFiscalItem, itemFisico.nf_entrada);
+              const notaFiscalFinal = notaFiscalBase === '-' && sol.nfCrossdocking
+                ? sol.nfCrossdocking
+                : notaFiscalBase;
+
+              const refFinal = obterValorSeguroTexto(it.referencia, itemFisico.referencia);
+              const fornecedorFinal = obterValorSeguroTexto(it.fornecedor, itemFisico.fornecedor);
+              const sapFinal = obterValorSeguroTexto(it.desenho_sap_manual || it.desenho_sap, itemFisico.desenho_sap);
+              const pnFinal = obterValorSeguroTexto(it.part_number_manual || it.part_number, itemFisico.part_number);
+
+              let descFinal = obterValorSeguroTexto(it.descricao_manual || it.descricao, itemFisico.descricao);
+              if (descFinal === '-') descFinal = 'Sem descrição';
+
+              const unidadeBase = obterValorSeguroTexto(it.unidade_medida_manual, itemFisico.unidade_medida);
+              const unidFinal = unidadeBase === '-' ? 'Un' : unidadeBase;
+
+              const alocacaoBase = obterValorSeguroTexto(it.alocacao, itemFisico.alocacao);
+              const alocFinal = alocacaoBase !== '-' ? alocacaoBase : (sol.tipo || '-');
+
+              const solicitacao = sol.ps || '-';
+              const bsSaida = sol.pl || '-';
+              const wbs = sol.wbs || '-';
+              const solicitante = sol.solicitante || '-';
+              const dataOperacao = sol.dataFinalizacaoISO || sol.dataCriacaoISO;
+
+              const itemHistorico = {
+                idUnico: `${sol.id}-${it.id}`,
+                idItem: it.id,
+                estoqueId: it.estoque_id,
+                tipoOriginal: sol.tipo,
+                desenhoSAP: sapFinal,
+                partNumber: pnFinal,
+                fornecedor: fornecedorFinal,
+                descricao: descFinal,
+                referencia: refFinal,
+                nfEntrada: notaFiscalFinal,
+                bsSaida,
+                solicitacao,
+                solicitante,
+                alocacao: alocFinal,
+                isEntrada,
+                qtdMovimentada: Number(it.quantidade_solicitada || 0),
+                unidadeMedida: unidFinal,
+                wbs,
+                dataSaida: formatarData(dataOperacao),
+                dataSort: new Date(dataOperacao).getTime()
+              };
+
+              // Texto normalizado uma vez, em vez de concatenar e converter a cada filtro.
+              itemHistorico.textoBusca = `${fornecedorFinal} ${pnFinal} ${notaFiscalFinal} ${bsSaida} ${wbs} ${solicitante} ${solicitacao} ${sapFinal} ${refFinal}`.toLowerCase();
+              itemsList.push(itemHistorico);
+            }
+          }
 
           itemsList.sort((a, b) => b.dataSort - a.dataSort);
           setItensArquivados(itemsList);
         } else {
-          showAlert("Erro", resSol.erro || resEstoque.erro, "error");
+          showAlert("Erro", resSol?.erro || resEstoque?.erro || 'Não foi possível carregar os dados de rastreabilidade.', "error");
         }
       } catch (error) {
-        showAlert("Erro de Conexão", "Não foi possível carregar o histórico de movimentações.", "error");
+        if (ativo) {
+          showAlert("Erro de Conexão", "Não foi possível carregar o histórico de movimentações.", "error");
+        }
       } finally {
-        setCarregando(false);
+        if (ativo) setCarregando(false);
       }
     };
-    
+
     if (estoqueAtual) {
       buscarHistorico();
     }
+
+    return () => {
+      ativo = false;
+    };
   }, [estoqueAtual, showAlert, recarregar]);
+
+  // Índice do ciclo de vida por registro físico: abre o modal sem filtrar
+  // e ordenar todo o histórico a cada duplo clique.
+  const movimentosPorEstoqueId = useMemo(() => {
+    const agrupados = new Map();
+
+    for (const movimento of itensArquivados) {
+      if (!movimento.estoqueId) continue;
+      const grupo = agrupados.get(movimento.estoqueId);
+      if (grupo) grupo.push(movimento);
+      else agrupados.set(movimento.estoqueId, [movimento]);
+    }
+
+    for (const grupo of agrupados.values()) {
+      grupo.sort((a, b) => a.dataSort - b.dataSort);
+    }
+
+    return agrupados;
+  }, [itensArquivados]);
 
   const handleDoubleClickRow = (item) => {
     if (!item.estoqueId) return;
     
-    const historicoCompleto = itensArquivados
-      .filter(i => i.estoqueId === item.estoqueId)
-      .sort((a, b) => a.dataSort - b.dataSort);
-      
+    const historicoCompleto = movimentosPorEstoqueId.get(item.estoqueId) || [];
+
     setMovimentosCicloVida(historicoCompleto);
     setDetalhesCicloVida({
       fornecedor: item.fornecedor, // ✨ Exibe o Fornecedor no Header do Modal (Substituindo PN)
@@ -260,35 +317,51 @@ export default function Traceabilly({ perfil }) {
     return tagsArray.includes(String(valorItem));
   };
 
-  const historicoFiltrado = itensArquivados.filter(item => {
-    if (termoPesquisa) {
-      const termo = termoPesquisa.toLowerCase();
-      // ✨ Adicionado Fornecedor na Pesquisa Global
-      const textoBuscavel = `${item.fornecedor} ${item.partNumber} ${item.nfEntrada} ${item.bsSaida} ${item.wbs} ${item.solicitante} ${item.solicitacao} ${item.desenhoSAP} ${item.referencia}`.toLowerCase();
-      if (!textoBuscavel.includes(termo)) return false;
-    }
+  const historicoFiltrado = useMemo(() => {
+    const termo = termoPesquisa ? termoPesquisa.toLowerCase() : '';
 
-    if (!passaNoFiltro(item.tipoOriginal, filtrosAvancados.tipoOriginal)) return false;
-    if (!passaNoFiltro(item.desenhoSAP, filtrosAvancados.desenhoSAP)) return false;
-    if (!passaNoFiltro(item.partNumber, filtrosAvancados.partNumber)) return false;
-    if (!passaNoFiltro(item.nfEntrada, filtrosAvancados.nfEntrada)) return false;
-    if (!passaNoFiltro(item.solicitante, filtrosAvancados.solicitante)) return false;
-    if (!passaNoFiltro(item.wbs, filtrosAvancados.wbs)) return false;
-    if (!passaNoFiltro(item.alocacao, filtrosAvancados.alocacao)) return false;
+    // Converte filtros com múltiplas tags em Sets uma única vez por alteração.
+    // Mantém a mesma comparação exata usada pelo filtro original.
+    const filtrosPreparados = Object.fromEntries(
+      Object.entries(filtrosAvancados).map(([chave, valor]) => [
+        chave,
+        valor ? new Set(String(valor).split(',')) : null
+      ])
+    );
 
-    if (filtrosAvancados.bsSaida) {
-      const bsOuSolicitacao = item.bsSaida !== '-' ? item.bsSaida : item.solicitacao;
-      if (!passaNoFiltro(bsOuSolicitacao, filtrosAvancados.bsSaida)) return false;
-    }
+    const passaNoFiltro = (valorItem, chaveFiltro) => {
+      const valores = filtrosPreparados[chaveFiltro];
+      return !valores || valores.has(String(valorItem));
+    };
 
-    return true;
-  });
+    return itensArquivados.filter((item) => {
+      if (termo && !item.textoBusca.includes(termo)) return false;
+
+      if (!passaNoFiltro(item.tipoOriginal, 'tipoOriginal')) return false;
+      if (!passaNoFiltro(item.desenhoSAP, 'desenhoSAP')) return false;
+      if (!passaNoFiltro(item.partNumber, 'partNumber')) return false;
+      if (!passaNoFiltro(item.nfEntrada, 'nfEntrada')) return false;
+      if (!passaNoFiltro(item.solicitante, 'solicitante')) return false;
+      if (!passaNoFiltro(item.wbs, 'wbs')) return false;
+      if (!passaNoFiltro(item.alocacao, 'alocacao')) return false;
+
+      if (filtrosPreparados.bsSaida) {
+        const bsOuSolicitacao = item.bsSaida !== '-' ? item.bsSaida : item.solicitacao;
+        if (!passaNoFiltro(bsOuSolicitacao, 'bsSaida')) return false;
+      }
+
+      return true;
+    });
+  }, [itensArquivados, termoPesquisa, filtrosAvancados]);
 
   const totalRegistrosFiltrados = historicoFiltrado.length;
   const totalPaginas = Math.max(1, Math.ceil(totalRegistrosFiltrados / itensPorPagina));
   const indexPrimeiroItem = (paginaAtual - 1) * itensPorPagina;
   const indexUltimoItem = Math.min(paginaAtual * itensPorPagina, totalRegistrosFiltrados);
-  const dadosPaginados = historicoFiltrado.slice(indexPrimeiroItem, indexUltimoItem);
+  const dadosPaginados = useMemo(
+    () => historicoFiltrado.slice(indexPrimeiroItem, indexUltimoItem),
+    [historicoFiltrado, indexPrimeiroItem, indexUltimoItem]
+  );
 
   // ✨ NOVA FUNÇÃO DE EXPORTAÇÃO PARA EXCEL (CABEÇALHO FORNECEDOR)
   const exportarParaExcel = async () => {
@@ -298,6 +371,8 @@ export default function Traceabilly({ perfil }) {
     }
 
     try {
+      const moduloExcelJS = await import('exceljs');
+      const ExcelJS = moduloExcelJS.default || moduloExcelJS;
       const workbook = new ExcelJS.Workbook();
       const worksheet = workbook.addWorksheet('Histórico Traceabilly');
 
@@ -651,3 +726,5 @@ export default function Traceabilly({ perfil }) {
     </div>
   );
 }
+
+
