@@ -133,7 +133,7 @@ const obterValorSeguroTexto = (valItem, valEstoque) => {
 
 // Retorna true somente quando a solicitação realmente possui uma ação de aprovação disponível.
 // Crossdocking permanece fora do filtro enquanto a NF ainda não consta no estoque.
-const estaProntaParaAprovacao = (solicitacao, estoqueDisponivel = []) => {
+const estaProntaParaAprovacao = (solicitacao, notasFiscaisNoEstoque = new Set()) => {
   if (solicitacao.status !== 'Pendente') return false;
   if (solicitacao.statusExibicao === 'Reintegrado') return false;
   if (solicitacao.statusExibicao === 'Cancelado' && solicitacao.tipo !== 'Cancelado') return false;
@@ -141,10 +141,7 @@ const estaProntaParaAprovacao = (solicitacao, estoqueDisponivel = []) => {
   if (solicitacao.tipo !== 'Crossdocking' || !solicitacao.nfCrossdocking) return true;
 
   const nfProcurada = String(solicitacao.nfCrossdocking).trim();
-  return estoqueDisponivel.some((itemEstoque) => (
-    String(itemEstoque.nf_entrada || '').trim() === nfProcurada
-    && String(itemEstoque.nf_entrada || '').trim() !== ''
-  ));
+  return notasFiscaisNoEstoque.has(nfProcurada);
 };
 
 export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
@@ -220,6 +217,16 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
     const map = {};
     estoque.forEach(e => { map[e.id] = e; });
     return map;
+  }, [estoque]);
+
+  // Índice das NFs recebidas: evita percorrer todo o estoque para cada Crossdocking.
+  const notasFiscaisNoEstoque = useMemo(() => {
+    const notas = new Set();
+    estoque.forEach((itemEstoque) => {
+      const nf = String(itemEstoque.nf_entrada || '').trim();
+      if (nf) notas.add(nf);
+    });
+    return notas;
   }, [estoque]);
 
   useEffect(() => {
@@ -365,35 +372,83 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
       return { ...primeiraResposta, dados: dadosCombinados };
     };
 
+    // Serializa as consultas e junta eventos próximos do Socket.IO em uma única atualização.
+    let efeitoAtivo = true;
+    let timerAtualizacaoSolicitacoes = null;
+    let buscaSolicitacoesEmAndamento = false;
+    let atualizacaoSolicitacoesPendente = false;
+
+    const aplicarResultadoSolicitacoes = (resultadoSol) => {
+      if (!efeitoAtivo || !resultadoSol?.sucesso) return;
+
+      // No Painel da Logística, usa a contagem completa retornada pelo backend.
+      // O total retornado pelo backend não é limitado ao número de linhas carregadas nesta tela.
+      if (perfil === 'logistica' && resultadoSol.total !== undefined && resultadoSol.total !== null) {
+        const totalRecebido = Number(resultadoSol.total);
+        if (Number.isFinite(totalRecebido)) {
+          setTotalSolicitacoesBackend(totalRecebido);
+        }
+      }
+
+      processarESetarSolicitacoes(resultadoSol.dados);
+    };
+
+    const atualizarSolicitacoes = async () => {
+      if (!efeitoAtivo) return null;
+
+      // Se uma consulta já estiver em andamento, marca apenas uma nova passada.
+      if (buscaSolicitacoesEmAndamento) {
+        atualizacaoSolicitacoesPendente = true;
+        return null;
+      }
+
+      buscaSolicitacoesEmAndamento = true;
+      let resultadoFinal = null;
+      try {
+        do {
+          atualizacaoSolicitacoesPendente = false;
+          try {
+            resultadoFinal = await buscarSolicitacoesAcompanhamento();
+          } catch (error) {
+            // Se chegou uma nova atualização durante a falha, tenta novamente uma vez.
+            if (efeitoAtivo && atualizacaoSolicitacoesPendente) continue;
+            throw error;
+          }
+
+          if (!efeitoAtivo) break;
+          aplicarResultadoSolicitacoes(resultadoFinal);
+        } while (atualizacaoSolicitacoesPendente && efeitoAtivo);
+
+        return resultadoFinal;
+      } finally {
+        buscaSolicitacoesEmAndamento = false;
+      }
+    };
+
     const buscarDadosIniciais = async () => {
       try {
         setCarregando(true);
 
         const [resultadoSol, resultadoEst] = await Promise.all([
-          buscarSolicitacoesAcompanhamento(),
+          atualizarSolicitacoes(),
           apiFetch(`/estoque/listar?filial=${estoqueAtual}`)
         ]);
 
-        if (resultadoEst.sucesso) setEstoque(resultadoEst.dados);
+        if (!efeitoAtivo) return;
 
-        if (resultadoSol.sucesso) {
-          // No Painel da Logística, usa a contagem completa retornada pelo backend.
-          // O campo totalItems do PocketBase não é limitado ao número de linhas desta resposta.
-          if (perfil === 'logistica' && resultadoSol.total !== undefined && resultadoSol.total !== null) {
-            const totalRecebido = Number(resultadoSol.total);
-            if (Number.isFinite(totalRecebido)) {
-              setTotalSolicitacoesBackend(totalRecebido);
-            }
-          }
+        if (resultadoEst?.sucesso) {
+          setEstoque(Array.isArray(resultadoEst.dados) ? resultadoEst.dados : []);
+        }
 
-          processarESetarSolicitacoes(resultadoSol.dados);
-        } else {
-          showAlert("Erro Operacional", resultadoSol.erro || 'Falha ao buscar dados.', "error");
+        if (!resultadoSol?.sucesso) {
+          showAlert("Erro Operacional", resultadoSol?.erro || 'Falha ao buscar dados.', "error");
         }
       } catch (error) {
-        showAlert("Falha de Conexão", `Verifique se o servidor está ativo. Erro: ${error.message}`, "error");
+        if (efeitoAtivo) {
+          showAlert("Falha de Conexão", `Verifique se o servidor está ativo. Erro: ${error.message}`, "error");
+        }
       } finally {
-        setCarregando(false);
+        if (efeitoAtivo) setCarregando(false);
       }
     };
 
@@ -401,29 +456,24 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
 
     const SOCKET_URL = urlDoServidor();
     const socket = io(SOCKET_URL, { transports: ['websocket', 'polling'] });
-    
-    socket.on('solicitacoes_atualizadas', async (payload) => {
-      if (payload && payload.filialOrigem && payload.filialOrigem !== estoqueAtual && estoqueAtual !== 'TODOS') return; 
 
-      try {
-        const resultadoSol = await buscarSolicitacoesAcompanhamento();
-        if (resultadoSol.sucesso) {
-          // Mantém o contador correto também após atualizações via Socket.IO.
-          if (perfil === 'logistica' && resultadoSol.total !== undefined && resultadoSol.total !== null) {
-            const totalRecebido = Number(resultadoSol.total);
-            if (Number.isFinite(totalRecebido)) {
-              setTotalSolicitacoesBackend(totalRecebido);
-            }
-          }
+    socket.on('solicitacoes_atualizadas', (payload) => {
+      if (payload && payload.filialOrigem && payload.filialOrigem !== estoqueAtual && estoqueAtual !== 'TODOS') return;
 
-          processarESetarSolicitacoes(resultadoSol.dados);
-        }
-      } catch (e) {
-        console.warn("Falha na atualização silenciosa dupla via socket.", e);
-      }
+      if (timerAtualizacaoSolicitacoes) clearTimeout(timerAtualizacaoSolicitacoes);
+      timerAtualizacaoSolicitacoes = setTimeout(() => {
+        timerAtualizacaoSolicitacoes = null;
+        atualizarSolicitacoes().catch((error) => {
+          if (efeitoAtivo) console.warn("Falha na atualização silenciosa via socket.", error);
+        });
+      }, 300);
     });
 
-    return () => socket.disconnect();
+    return () => {
+      efeitoAtivo = false;
+      if (timerAtualizacaoSolicitacoes) clearTimeout(timerAtualizacaoSolicitacoes);
+      socket.disconnect();
+    };
   }, [estoqueAtual, perfil, showAlert]);
 
   useEffect(() => { setPaginaAtual(1); }, [filtroAtivo, filtroStatus, somentePrecisamAprovar, termoPesquisaFiltro, filtrosAvancados, ordenacao]);
@@ -462,8 +512,8 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
   };
 
   const quantidadePrecisamAprovar = useMemo(() => (
-    dadosTabela.filter((item) => estaProntaParaAprovacao(item, estoque)).length
-  ), [dadosTabela, estoque]);
+    dadosTabela.filter((item) => estaProntaParaAprovacao(item, notasFiscaisNoEstoque)).length
+  ), [dadosTabela, notasFiscaisNoEstoque]);
 
   const handleLimparFiltros = () => {
     setFiltrosAvancados({ tipo: '', id: '', solicitante: '', wbs: '', sap: '', nf: '', pl: '', filial: '', destino: '', statusExibicao: '' });
@@ -472,7 +522,7 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
   const dadosFiltrados = useMemo(() => {
     return dadosTabela.filter((item) => {
       if (estoqueAtual && estoqueAtual !== 'TODOS' && item.filial !== estoqueAtual) return false;
-      if (somentePrecisamAprovar && !estaProntaParaAprovacao(item, estoque)) return false;
+      if (somentePrecisamAprovar && !estaProntaParaAprovacao(item, notasFiscaisNoEstoque)) return false;
 
       if (filtroStatus !== 'Todos') {
         if (filtroStatus === 'Pendente' && item.status !== 'Pendente') return false;
@@ -516,7 +566,7 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
       }
       return true;
     });
-  }, [dadosTabela, estoqueAtual, estoque, filtroStatus, somentePrecisamAprovar, filtroAtivo, filtrosAvancados, termoPesquisaFiltro]);
+  }, [dadosTabela, estoqueAtual, notasFiscaisNoEstoque, filtroStatus, somentePrecisamAprovar, filtroAtivo, filtrosAvancados, termoPesquisaFiltro]);
 
   const dadosOrdenados = useMemo(() => {
     const { coluna, direcao } = ordenacao;
@@ -549,16 +599,31 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
   }, [dadosFiltrados, ordenacao]);
 
   const kpis = useMemo(() => {
+    let pendentes = 0;
+    let andamento = 0;
+    let concluidos = 0;
+    let recusados = 0;
+    let cancelados = 0;
+
+    // Calcula os cinco indicadores em uma única passagem pelos registros filtrados.
+    for (const item of dadosOrdenados) {
+      if (item.status === "Pendente") pendentes++;
+      if (item.status === "Em Separação" || item.status === "Em Andamento") andamento++;
+      if (item.status === "Concluído" || item.statusExibicao === "Reintegrado") concluidos++;
+      if (item.status === "Recusado") recusados++;
+      if (item.status === "Cancelado" || item.statusExibicao === "Cancelado") cancelados++;
+    }
+
     return {
       // Na Logística, mostra todas as solicitações da filial, mesmo que a
-      // consulta de registros tenha retornado somente os primeiros 1.000.
+      // consulta de registros tenha retornado somente os primeiros 2.000.
       // No perfil Cliente, preserva o cálculo anterior.
       total: perfil === 'logistica' ? totalSolicitacoesBackend : dadosOrdenados.length,
-      pendentes: dadosOrdenados.filter((item) => item.status === "Pendente").length,
-      andamento: dadosOrdenados.filter((item) => item.status === "Em Separação" || item.status === "Em Andamento").length,
-      concluidos: dadosOrdenados.filter((item) => item.status === "Concluído" || item.statusExibicao === "Reintegrado").length,
-      recusados: dadosOrdenados.filter((item) => item.status === "Recusado").length,
-      cancelados: dadosOrdenados.filter((item) => item.status === "Cancelado" || item.statusExibicao === "Cancelado").length,
+      pendentes,
+      andamento,
+      concluidos,
+      recusados,
+      cancelados,
     };
   }, [dadosOrdenados, perfil, totalSolicitacoesBackend]);
 
@@ -944,7 +1009,7 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
                   let nfNoEstoque = true;
 
                   if (isCrossdocking && linha.nfCrossdocking) {
-                    nfNoEstoque = estoque.some(itemEstoque => String(itemEstoque.nf_entrada || '').trim() === String(linha.nfCrossdocking || '').trim() && String(itemEstoque.nf_entrada || '').trim() !== '');
+                    nfNoEstoque = notasFiscaisNoEstoque.has(String(linha.nfCrossdocking || '').trim());
                   }
                   const statusBloqueado = isCrossdocking && !nfNoEstoque;
                   
