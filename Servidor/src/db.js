@@ -21,11 +21,29 @@ const { performance } = require('perf_hooks');
 // Diagnostico leve de consultas: acumula tempos por colecao/operação em memoria.
 // Nenhum filtro, parametro ou conteudo dos registros e armazenado nos metricas.
 const metricasConsultas = new Map();
-// Leituras exatamente iguais que chegam enquanto a primeira ainda esta em
-// andamento compartilham a mesma consulta. O resultado nao fica em cache:
-// assim que a Promise termina, a proxima chamada volta ao PocketBase.
+// Leituras exatamente iguais que chegam enquanto a primeira esta em
+// andamento compartilham a mesma consulta.
 const leiturasEmAndamento = new Map();
 const metricasLeiturasCompartilhadas = { total: 0, porColecao: new Map() };
+
+// Cache curto somente para listagens recorrentes de solicitacoes e seus dados
+// relacionados. Estoque fica fora para preservar a leitura sempre atual do saldo.
+// O TTL pode ser ajustado por ambiente; 0 desativa o cache.
+const TTL_CACHE_LEITURAS_MS = (() => {
+  const valor = Number(process.env.DB_READ_CACHE_TTL_MS ?? 2000);
+  return Number.isFinite(valor) && valor >= 0 ? valor : 2000;
+})();
+const COLECOES_CACHE_LISTAR = new Set([
+  'solicitacoes_itens',
+  'anexos',
+  'packing_lists',
+  'notas_fiscais',
+]);
+const COLECOES_CACHE_PAGINA = new Set(['solicitacoes']);
+const cacheLeituras = new Map();
+const geracoesCacheColecao = new Map();
+const metricasCacheLeituras = { acertos: 0, expirados: 0 };
+const LIMITE_ENTRADAS_CACHE = 500;
 const LIMIAR_CONSULTA_LENTA_MS = (() => {
   const valor = Number(process.env.DB_SLOW_QUERY_MS || 500);
   return Number.isFinite(valor) && valor >= 0 ? valor : 500;
@@ -97,6 +115,7 @@ async function medirConsulta(colecao, operacao, tarefa) {
 }
 
 function obterMetricasConsultas() {
+  limparCacheExpirado();
   const consultas = [...metricasConsultas.values()]
     .map((item) => ({
       ...item,
@@ -122,6 +141,12 @@ function obterMetricasConsultas() {
       porColecao: Object.fromEntries(
         [...metricasLeiturasCompartilhadas.porColecao.entries()].sort((a, b) => a[0].localeCompare(b[0]))
       ),
+    },
+    cacheLeituras: {
+      ttlMs: TTL_CACHE_LEITURAS_MS,
+      acertos: metricasCacheLeituras.acertos,
+      expirados: metricasCacheLeituras.expirados,
+      entradasAtivas: cacheLeituras.size,
     },
   };
 }
@@ -182,8 +207,55 @@ function copiarResultadoLeitura(resultado) {
   return copiarRegistroLeitura(resultado);
 }
 
+function obterGeracaoCache(colecao) {
+  return geracoesCacheColecao.get(colecao) || 0;
+}
+
+function cachePermitidoPara(chave, colecao) {
+  if (TTL_CACHE_LEITURAS_MS <= 0) return false;
+  if (chave.startsWith('listar:')) return COLECOES_CACHE_LISTAR.has(colecao);
+  if (chave.startsWith('pagina:')) return COLECOES_CACHE_PAGINA.has(colecao);
+  return false;
+}
+
+function limparCacheExpirado(agora = performance.now()) {
+  for (const [chave, entrada] of cacheLeituras) {
+    if (entrada.expiraEm <= agora || entrada.geracao !== obterGeracaoCache(entrada.colecao)) {
+      cacheLeituras.delete(chave);
+    }
+  }
+}
+
+// Toda escrita na colecao invalida suas respostas armazenadas e incrementa a
+// geracao. Assim, uma consulta antiga que termine depois da escrita nao pode
+// repovoar o cache com dados anteriores a alteracao.
+function invalidarCacheColecao(colecao) {
+  geracoesCacheColecao.set(colecao, obterGeracaoCache(colecao) + 1);
+  for (const [chave, entrada] of cacheLeituras) {
+    if (entrada.colecao === colecao) cacheLeituras.delete(chave);
+  }
+}
+
 async function executarLeituraCompartilhada(chave, colecao, tarefa) {
-  const existente = leiturasEmAndamento.get(chave);
+  const usarCache = cachePermitidoPara(chave, colecao);
+  const geracaoInicial = usarCache ? obterGeracaoCache(colecao) : null;
+  // Leituras iniciadas depois de uma escrita nao podem compartilhar uma
+  // Promise que comecou antes dela.
+  const chaveEmAndamento = usarCache ? `${chave}:geracao:${geracaoInicial}` : chave;
+
+  if (usarCache) {
+    const entrada = cacheLeituras.get(chave);
+    if (entrada && entrada.expiraEm > performance.now() && entrada.geracao === geracaoInicial) {
+      metricasCacheLeituras.acertos += 1;
+      return copiarResultadoLeitura(entrada.resultado);
+    }
+    if (entrada) {
+      cacheLeituras.delete(chave);
+      metricasCacheLeituras.expirados += 1;
+    }
+  }
+
+  const existente = leiturasEmAndamento.get(chaveEmAndamento);
   if (existente) {
     metricasLeiturasCompartilhadas.total += 1;
     metricasLeiturasCompartilhadas.porColecao.set(
@@ -194,11 +266,28 @@ async function executarLeituraCompartilhada(chave, colecao, tarefa) {
   }
 
   const promessa = Promise.resolve().then(tarefa);
-  leiturasEmAndamento.set(chave, promessa);
+  leiturasEmAndamento.set(chaveEmAndamento, promessa);
   try {
-    return copiarResultadoLeitura(await promessa);
+    const resultado = await promessa;
+
+    // So guarda se nenhuma escrita ocorreu enquanto a consulta estava ativa.
+    if (usarCache && obterGeracaoCache(colecao) === geracaoInicial) {
+      limparCacheExpirado();
+      if (cacheLeituras.size >= LIMITE_ENTRADAS_CACHE) {
+        const primeiraChave = cacheLeituras.keys().next().value;
+        if (primeiraChave !== undefined) cacheLeituras.delete(primeiraChave);
+      }
+      cacheLeituras.set(chave, {
+        colecao,
+        geracao: geracaoInicial,
+        expiraEm: performance.now() + TTL_CACHE_LEITURAS_MS,
+        resultado: copiarResultadoLeitura(resultado),
+      });
+    }
+
+    return copiarResultadoLeitura(resultado);
   } finally {
-    if (leiturasEmAndamento.get(chave) === promessa) leiturasEmAndamento.delete(chave);
+    if (leiturasEmAndamento.get(chaveEmAndamento) === promessa) leiturasEmAndamento.delete(chaveEmAndamento);
   }
 }
 
@@ -395,37 +484,80 @@ async function listarPorIds(colecao, campo, ids, opcoes = {}) {
 }
 
 // --------------------------------------------------------------- gravacoes
+// Limita a concorrencia das gravacoes independentes em lote. Se uma falhar,
+// nenhum novo registro e iniciado; as operacoes que ja estavam em andamento
+// sao aguardadas antes de propagar o erro. Os resultados mantem a ordem de entrada.
+const CONCORRENCIA_GRAVACOES_LOTE = 3;
+
+async function executarComConcorrenciaLimitada(lista, tarefa, concorrencia = CONCORRENCIA_GRAVACOES_LOTE) {
+  if (!Array.isArray(lista) || lista.length === 0) return [];
+
+  const resultados = new Array(lista.length);
+  const limite = Math.max(1, Math.min(CONCORRENCIA_GRAVACOES_LOTE, Number(concorrencia) || CONCORRENCIA_GRAVACOES_LOTE));
+  let proximoIndice = 0;
+  let falhou = false;
+  let primeiroErro;
+
+  const trabalhador = async () => {
+    while (!falhou) {
+      const indice = proximoIndice;
+      if (indice >= lista.length) return;
+      proximoIndice += 1;
+
+      try {
+        resultados[indice] = await tarefa(lista[indice], indice);
+      } catch (erro) {
+        if (!falhou) {
+          falhou = true;
+          primeiroErro = erro;
+        }
+        return;
+      }
+    }
+  };
+
+  const quantidadeTrabalhadores = Math.min(limite, lista.length);
+  await Promise.all(Array.from({ length: quantidadeTrabalhadores }, () => trabalhador()));
+
+  if (falhou) throw primeiroErro;
+  return resultados;
+}
+
 async function criar(colecao, dados) {
-  return medirConsulta(colecao, 'criar', () => pb.collection(colecao).create(dados));
+  const resultado = await medirConsulta(colecao, 'criar', () => pb.collection(colecao).create(dados));
+  invalidarCacheColecao(colecao);
+  return resultado;
 }
 
 async function criarVarios(colecao, listaDeDados) {
-  const criados = [];
-  for (const dados of listaDeDados) criados.push(await criar(colecao, dados));
-  return criados;
+  return executarComConcorrenciaLimitada(listaDeDados, (dados) => criar(colecao, dados));
 }
 
 async function atualizar(colecao, id, dados) {
-  return medirConsulta(colecao, 'atualizar', () =>
+  const resultado = await medirConsulta(colecao, 'atualizar', () =>
     pb.collection(colecao).update(String(id), dados)
   );
+  invalidarCacheColecao(colecao);
+  return resultado;
 }
 
 async function remover(colecao, id) {
-  return medirConsulta(colecao, 'remover', () => pb.collection(colecao).delete(String(id)));
+  const resultado = await medirConsulta(colecao, 'remover', () => pb.collection(colecao).delete(String(id)));
+  invalidarCacheColecao(colecao);
+  return resultado;
 }
 
 // Apaga tudo que casa com o filtro (o PocketBase nao tem DELETE em lote).
 async function removerOnde(colecao, filtro) {
   const registros = await listar(colecao, { filter: filtro, fields: 'id' });
-  for (const r of registros) await remover(colecao, r.id);
+  await executarComConcorrenciaLimitada(registros, (registro) => remover(colecao, registro.id));
   return registros.length;
 }
 
 // Atualiza tudo que casa com o filtro (idem: nao ha UPDATE em lote).
 async function atualizarOnde(colecao, filtro, dados) {
   const registros = await listar(colecao, { filter: filtro, fields: 'id' });
-  for (const r of registros) await atualizar(colecao, r.id, dados);
+  await executarComConcorrenciaLimitada(registros, (registro) => atualizar(colecao, registro.id, dados));
   return registros.length;
 }
 
