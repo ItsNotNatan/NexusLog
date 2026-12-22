@@ -395,14 +395,51 @@ async function listarPorIds(colecao, campo, ids, opcoes = {}) {
 }
 
 // --------------------------------------------------------------- gravacoes
+// Limita a concorrencia das gravacoes independentes em lote. Se uma falhar,
+// nenhum novo registro e iniciado; as operacoes que ja estavam em andamento
+// sao aguardadas antes de propagar o erro. Os resultados mantem a ordem de entrada.
+const CONCORRENCIA_GRAVACOES_LOTE = 3;
+
+async function executarComConcorrenciaLimitada(lista, tarefa, concorrencia = CONCORRENCIA_GRAVACOES_LOTE) {
+  if (!Array.isArray(lista) || lista.length === 0) return [];
+
+  const resultados = new Array(lista.length);
+  const limite = Math.max(1, Math.min(CONCORRENCIA_GRAVACOES_LOTE, Number(concorrencia) || CONCORRENCIA_GRAVACOES_LOTE));
+  let proximoIndice = 0;
+  let falhou = false;
+  let primeiroErro;
+
+  const trabalhador = async () => {
+    while (!falhou) {
+      const indice = proximoIndice;
+      if (indice >= lista.length) return;
+      proximoIndice += 1;
+
+      try {
+        resultados[indice] = await tarefa(lista[indice], indice);
+      } catch (erro) {
+        if (!falhou) {
+          falhou = true;
+          primeiroErro = erro;
+        }
+        return;
+      }
+    }
+  };
+
+  const quantidadeTrabalhadores = Math.min(limite, lista.length);
+  await Promise.all(Array.from({ length: quantidadeTrabalhadores }, () => trabalhador()));
+
+  if (falhou) throw primeiroErro;
+  return resultados;
+}
+
 async function criar(colecao, dados) {
   return medirConsulta(colecao, 'criar', () => pb.collection(colecao).create(dados));
 }
 
 async function criarVarios(colecao, listaDeDados) {
-  const criados = [];
-  for (const dados of listaDeDados) criados.push(await criar(colecao, dados));
-  return criados;
+  return executarComConcorrenciaLimitada(listaDeDados, (dados) => criar(colecao, dados));
 }
 
 async function atualizar(colecao, id, dados) {
@@ -418,14 +455,14 @@ async function remover(colecao, id) {
 // Apaga tudo que casa com o filtro (o PocketBase nao tem DELETE em lote).
 async function removerOnde(colecao, filtro) {
   const registros = await listar(colecao, { filter: filtro, fields: 'id' });
-  for (const r of registros) await remover(colecao, r.id);
+  await executarComConcorrenciaLimitada(registros, (registro) => remover(colecao, registro.id));
   return registros.length;
 }
 
 // Atualiza tudo que casa com o filtro (idem: nao ha UPDATE em lote).
 async function atualizarOnde(colecao, filtro, dados) {
   const registros = await listar(colecao, { filter: filtro, fields: 'id' });
-  for (const r of registros) await atualizar(colecao, r.id, dados);
+  await executarComConcorrenciaLimitada(registros, (registro) => atualizar(colecao, registro.id, dados));
   return registros.length;
 }
 
