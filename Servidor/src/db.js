@@ -44,6 +44,29 @@ const cacheLeituras = new Map();
 const geracoesCacheColecao = new Map();
 const metricasCacheLeituras = { acertos: 0, expirados: 0 };
 const LIMITE_ENTRADAS_CACHE = 500;
+
+// Limita globalmente o numero de leituras paginadas de solicitacoes e colecoes
+// relacionadas em andamento. Cada tela pode disparar varias paginas e cada
+// pagina consulta ate quatro colecoes relacionadas; sem um limite global,
+// varios usuarios podem multiplicar essa concorrencia e pressionar o PocketBase.
+// Padrao 12; pode ser ajustado sem alterar codigo via DB_RELATED_READ_CONCURRENCY.
+const LIMITE_CONSULTAS_RELACIONADAS = (() => {
+  const valor = Number(process.env.DB_RELATED_READ_CONCURRENCY ?? 12);
+  return Number.isFinite(valor) && valor >= 1
+    ? Math.min(24, Math.max(1, Math.floor(valor)))
+    : 12;
+})();
+const filaConsultasRelacionadas = [];
+const metricasControleLeituras = {
+  totalExecutadas: 0,
+  totalQueAguardaram: 0,
+  emAndamento: 0,
+  aguardando: 0,
+  picoEmAndamento: 0,
+  picoFila: 0,
+};
+let consultasRelacionadasAtivas = 0;
+
 const LIMIAR_CONSULTA_LENTA_MS = (() => {
   const valor = Number(process.env.DB_SLOW_QUERY_MS || 500);
   return Number.isFinite(valor) && valor >= 0 ? valor : 500;
@@ -148,6 +171,11 @@ function obterMetricasConsultas() {
       expirados: metricasCacheLeituras.expirados,
       entradasAtivas: cacheLeituras.size,
     },
+    // Mostra se leituras de varias paginas/telas estao disputando o acesso ao PB.
+    controleConcorrenciaLeituras: {
+      limite: LIMITE_CONSULTAS_RELACIONADAS,
+      ...metricasControleLeituras,
+    },
   };
 }
 
@@ -236,6 +264,53 @@ function invalidarCacheColecao(colecao) {
   }
 }
 
+// Semaforo global para impedir rajadas de consultas relacionadas quando
+// varias paginas/telas (ou usuarios) carregam solicitacoes simultaneamente.
+// O slot e transferido diretamente ao proximo item da fila, preservando FIFO.
+async function executarLeituraRelacionadaLimitada(tarefa) {
+  if (consultasRelacionadasAtivas >= LIMITE_CONSULTAS_RELACIONADAS) {
+    metricasControleLeituras.totalQueAguardaram += 1;
+    metricasControleLeituras.aguardando += 1;
+    await new Promise((resolve) => {
+      filaConsultasRelacionadas.push(resolve);
+      metricasControleLeituras.picoFila = Math.max(
+        metricasControleLeituras.picoFila,
+        filaConsultasRelacionadas.length
+      );
+    });
+    metricasControleLeituras.aguardando -= 1;
+  } else {
+    consultasRelacionadasAtivas += 1;
+  }
+
+  metricasControleLeituras.totalExecutadas += 1;
+  metricasControleLeituras.emAndamento = consultasRelacionadasAtivas;
+  metricasControleLeituras.picoEmAndamento = Math.max(
+    metricasControleLeituras.picoEmAndamento,
+    consultasRelacionadasAtivas
+  );
+
+  try {
+    return await tarefa();
+  } finally {
+    const proximo = filaConsultasRelacionadas.shift();
+    if (proximo) {
+      // O slot continua ocupado e passa diretamente para a proxima consulta.
+      proximo();
+    } else {
+      consultasRelacionadasAtivas -= 1;
+    }
+    metricasControleLeituras.emAndamento = consultasRelacionadasAtivas;
+  }
+}
+
+function deveLimitarConcorrenciaLeitura(chave, colecao) {
+  return (
+    (chave.startsWith('listar:') && COLECOES_CACHE_LISTAR.has(colecao)) ||
+    (chave.startsWith('pagina:') && COLECOES_CACHE_PAGINA.has(colecao))
+  );
+}
+
 async function executarLeituraCompartilhada(chave, colecao, tarefa) {
   const usarCache = cachePermitidoPara(chave, colecao);
   const geracaoInicial = usarCache ? obterGeracaoCache(colecao) : null;
@@ -265,7 +340,11 @@ async function executarLeituraCompartilhada(chave, colecao, tarefa) {
     return copiarResultadoLeitura(await existente);
   }
 
-  const promessa = Promise.resolve().then(tarefa);
+  const promessa = Promise.resolve().then(() =>
+    deveLimitarConcorrenciaLeitura(chave, colecao)
+      ? executarLeituraRelacionadaLimitada(tarefa)
+      : tarefa()
+  );
   leiturasEmAndamento.set(chaveEmAndamento, promessa);
   try {
     const resultado = await promessa;
