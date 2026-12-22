@@ -421,16 +421,26 @@ async function listarPaginadoConcorrente(colecao, opcoes = {}, porPagina = 1000,
 
   return medirConsulta(colecao, 'listar', async () => {
     const collection = pb.collection(colecao);
-    const primeiraPagina = await collection.getList(1, limitePagina, opcoes);
+
+    // O total de paginas e necessario somente na primeira resposta.
+    // A partir da segunda, skipTotal evita repetir a consulta de contagem
+    // (COUNT) do PocketBase. As paginas continuam buscando todos os registros
+    // com os mesmos filtros e ordenacao; apenas os metadados de total das
+    // paginas seguintes deixam de ser calculados e retornam -1.
+    const primeiraPagina = await collection.getList(1, limitePagina, {
+      ...opcoes,
+      skipTotal: false,
+    });
     const totalPaginas = Math.max(1, Number(primeiraPagina.totalPages) || 1);
     const registros = [...(primeiraPagina.items || [])];
+    const opcoesPaginasRestantes = { ...opcoes, skipTotal: true };
 
     for (let primeira = 2; primeira <= totalPaginas; primeira += limiteConcorrencia) {
       const paginas = [];
       const ultima = Math.min(totalPaginas, primeira + limiteConcorrencia - 1);
 
       for (let numero = primeira; numero <= ultima; numero += 1) {
-        paginas.push(collection.getList(numero, limitePagina, opcoes));
+        paginas.push(collection.getList(numero, limitePagina, opcoesPaginasRestantes));
       }
 
       const resultados = await Promise.all(paginas);
