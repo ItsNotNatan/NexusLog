@@ -17,6 +17,12 @@
 // =================================================================
 const { pb, withAuth } = require('./config/pocketbase');
 const { performance } = require('perf_hooks');
+const { AsyncLocalStorage } = require('async_hooks');
+
+// Mantem a rota Express associada a cada consulta sem misturar requisicoes
+// simultaneas. O objeto req e consultado somente no momento da medicao.
+const contextoRequisicao = new AsyncLocalStorage();
+const metricasConsultasPorRota = new Map();
 
 // Diagnostico leve de consultas: acumula tempos por colecao/operação em memoria.
 // Nenhum filtro, parametro ou conteudo dos registros e armazenado nos metricas.
@@ -78,6 +84,63 @@ function contarResultado(resultado) {
   return resultado == null ? 0 : 1;
 }
 
+// Usa o template da rota Express (por exemplo, /:id/status), nunca a URL
+// completa com identificadores, query strings ou dados enviados pelo usuario.
+function obterContextoRotaAtual() {
+  const contexto = contextoRequisicao.getStore();
+  const req = contexto && contexto.req;
+
+  if (!req) return { metodo: 'BG', rota: 'SEM_REQUISICAO' };
+
+  const metodo = String(req.method || 'HTTP').toUpperCase();
+  const baseUrl = typeof req.baseUrl === 'string' ? req.baseUrl : '';
+  const caminhoDefinido = req.route && req.route.path;
+  let caminho = '';
+
+  if (typeof caminhoDefinido === 'string') {
+    caminho = caminhoDefinido;
+  } else if (Array.isArray(caminhoDefinido)) {
+    caminho = caminhoDefinido.filter((item) => typeof item === 'string').join('|');
+  }
+
+  // Se uma consulta ocorrer antes do Express identificar a rota, nao grava
+  // req.path, pois ele poderia conter IDs ou outros valores dinamicos.
+  const rota = caminho ? `${baseUrl}${caminho}` : `${baseUrl}/ROTA_NAO_IDENTIFICADA`;
+  return { metodo, rota };
+}
+
+// Middleware instalado apenas no prefixo /api. O AsyncLocalStorage preserva
+// o contexto atraves de await/Promise e separa requisicoes concorrentes.
+function middlewareContextoRequisicao(req, res, next) {
+  return contextoRequisicao.run({ req }, () => next());
+}
+
+function registrarMetricaConsultaPorRota(contextoRota, colecao, operacao, duracaoMs, resultado, erro) {
+  const chave = `${contextoRota.metodo} ${contextoRota.rota} | ${colecao}.${operacao}`;
+  const atual = metricasConsultasPorRota.get(chave) || {
+    metodo: contextoRota.metodo,
+    rota: contextoRota.rota,
+    colecao,
+    operacao,
+    chamadas: 0,
+    erros: 0,
+    tempoTotalMs: 0,
+    tempoMaximoMs: 0,
+    ultimaDuracaoMs: 0,
+    ultimoResultado: 0,
+    ultimaExecucao: null,
+  };
+
+  atual.chamadas += 1;
+  if (erro) atual.erros += 1;
+  atual.tempoTotalMs += duracaoMs;
+  atual.tempoMaximoMs = Math.max(atual.tempoMaximoMs, duracaoMs);
+  atual.ultimaDuracaoMs = duracaoMs;
+  atual.ultimoResultado = contarResultado(resultado);
+  atual.ultimaExecucao = new Date().toISOString();
+  metricasConsultasPorRota.set(chave, atual);
+}
+
 function registrarMetricaConsulta(colecao, operacao, duracaoMs, duracaoComAuthMs, resultado, erro) {
   const chave = `${colecao}.${operacao}`;
   const atual = metricasConsultas.get(chave) || {
@@ -101,9 +164,15 @@ function registrarMetricaConsulta(colecao, operacao, duracaoMs, duracaoComAuthMs
   atual.ultimaExecucao = new Date().toISOString();
   metricasConsultas.set(chave, atual);
 
+  const contextoRota = obterContextoRotaAtual();
+  registrarMetricaConsultaPorRota(contextoRota, colecao, operacao, duracaoMs, resultado, erro);
+
   if (LIMIAR_CONSULTA_LENTA_MS > 0 && duracaoMs >= LIMIAR_CONSULTA_LENTA_MS) {
     const estado = erro ? 'FALHOU' : 'LENTA';
-    console.warn(`[DB ${estado}] ${chave} | ${duracaoMs.toFixed(1)} ms | registros=${quantidade}`);
+    console.warn(
+      `[DB ${estado}] ${chave} | ${contextoRota.metodo} ${contextoRota.rota} | ` +
+      `${duracaoMs.toFixed(1)} ms | registros=${quantidade}`
+    );
   }
 }
 
@@ -152,11 +221,25 @@ function obterMetricasConsultas() {
     }))
     .sort((a, b) => b.tempoTotalMs - a.tempoTotalMs);
 
+  const consultasPorRota = [...metricasConsultasPorRota.values()]
+    .map((item) => ({
+      ...item,
+      tempoMedioMs: item.chamadas ? Number((item.tempoTotalMs / item.chamadas).toFixed(1)) : 0,
+      tempoTotalMs: Number(item.tempoTotalMs.toFixed(1)),
+      tempoMaximoMs: Number(item.tempoMaximoMs.toFixed(1)),
+      ultimaDuracaoMs: Number(item.ultimaDuracaoMs.toFixed(1)),
+    }))
+    .sort((a, b) => b.tempoTotalMs - a.tempoTotalMs);
+
   return {
     limiarConsultaLentaMs: LIMIAR_CONSULTA_LENTA_MS,
     totalChamadas: consultas.reduce((total, item) => total + item.chamadas, 0),
     totalErros: consultas.reduce((total, item) => total + item.erros, 0),
     consultas,
+    // Agrupamento adicional para descobrir qual rota gerou cada consulta.
+    // O agrupamento usa templates Express e nao guarda IDs ou query strings.
+    totalGruposPorRota: consultasPorRota.length,
+    consultasPorRota,
     // Chamadas logicas que foram atendidas por uma leitura ja em andamento.
     // Isso ajuda a distinguir repeticao simultanea de consultas distintas.
     leiturasCompartilhadas: {
@@ -666,6 +749,7 @@ module.exports = {
   pb, withAuth, f,
   dt, paraData, txt,
   listar, listarPaginadoConcorrente, pagina, um, porId, listarPorIds, obterMetricasConsultas,
+  middlewareContextoRequisicao,
   criar, criarVarios, atualizar, remover, removerOnde, atualizarOnde,
   emFila,
 };
