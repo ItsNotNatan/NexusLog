@@ -1,33 +1,93 @@
 // =================================================================
 // ARQUIVO: src/services/backupExcelService.js
-// DESCRIÇÃO: Serviço responsável por exportar os dados do sistema
-// para um ficheiro Excel, criando uma aba (worksheet) para cada filial.
+// DESCRICAO: Backup automatico do estoque em Excel, otimizado para reduzir
+//            o volume lido do PocketBase e o custo de distribuicao por filial.
 // =================================================================
-
 const ExcelJS = require('exceljs');
 const path = require('path');
 const fs = require('fs');
-const db = require('../db'); // Importamos a conexão com o banco de dados
+const db = require('../db');
 
-/**
- * Função principal que gera o backup em Excel com múltiplas abas.
- */
+// O arquivo Excel usa somente estes campos. Projetar a consulta evita trazer
+// colunas que nao participam do backup, sem alterar nenhuma coluna exportada.
+const CAMPOS_ESTOQUE_BACKUP = [
+  'desenho_sap',
+  'descricao',
+  'part_number',
+  'quantidade_disponivel',
+  'referencia',
+  'unidade_medida',
+  'nf_entrada',
+  'fornecedor',
+  'wbs',
+  'nome_projeto',
+  'emissao_nf',
+  'receb_nf',
+  'documento_compras',
+  'valor_unitario',
+  'filial_id',
+  'deposito',
+  'alocacao',
+].join(',');
+
+const TAMANHO_PAGINA_BACKUP = 1000;
+const CONCORRENCIA_PAGINACAO_BACKUP = 4;
+
+async function carregarEstoqueParaBackup() {
+  const opcoes = { fields: CAMPOS_ESTOQUE_BACKUP };
+
+  // Reutiliza o helper ja existente no db.js: primeira pagina calcula o total
+  // e as demais usam skipTotal. Mantem todos os registros e a medicao central.
+  if (typeof db.listarPaginadoConcorrente === 'function') {
+    return db.listarPaginadoConcorrente(
+      'estoque',
+      opcoes,
+      TAMANHO_PAGINA_BACKUP,
+      CONCORRENCIA_PAGINACAO_BACKUP
+    );
+  }
+
+  // Compatibilidade com instalacoes que ainda nao possuem o helper paginado.
+  return db.listar('estoque', opcoes);
+}
+
+function agruparEstoquePorFilial(estoque) {
+  const porFilial = new Map();
+  const semFilial = [];
+
+  // Uma unica passagem substitui um filter completo para cada filial.
+  for (const item of estoque || []) {
+    const filialId = item && item.filial_id;
+    if (!filialId || (typeof filialId === 'string' && filialId.trim() === '')) {
+      semFilial.push(item);
+      continue;
+    }
+
+    let itensDaFilial = porFilial.get(filialId);
+    if (!itensDaFilial) {
+      itensDaFilial = [];
+      porFilial.set(filialId, itensDaFilial);
+    }
+    itensDaFilial.push(item);
+  }
+
+  return { porFilial, semFilial };
+}
+
 async function gerarBackupExcel() {
   try {
     console.log('\n📊 [BACKUP EXCEL] Iniciando a geração do backup distribuído por filiais...');
-    
-    // PASSO 1: Criação de um novo "Livro" de Excel (O ficheiro único)
+
     const workbook = new ExcelJS.Workbook();
     workbook.creator = 'NexusLog Auto-Backup';
     workbook.created = new Date();
 
-    // PASSO 2: Buscar as filiais e o stock à base de dados
-    // Utilizamos a função listar do db.js para ir buscar tudo
+    // As filiais continuam sendo consultadas normalmente; o estoque agora
+    // vem paginado e somente com os campos efetivamente exportados.
     const filiais = await db.listar('filiais');
-    const estoque = await db.listar('estoque');
+    const estoque = await carregarEstoqueParaBackup();
+    const { porFilial, semFilial } = agruparEstoquePorFilial(estoque);
 
-    // --- FUNÇÃO AUXILIAR ---
-    // Cria as 17 colunas e aplica o estilo (fundo azul, texto branco)
     const configurarCabecalho = (sheet) => {
       sheet.columns = [
         { header: 'NUM SAP | DESENHO', key: 'sap', width: 20 },
@@ -46,7 +106,7 @@ async function gerarBackupExcel() {
         { header: 'VLR. UNITÁRIO NOTA FISCAL', key: 'val', width: 25 },
         { header: 'FILIAL', key: 'filial', width: 15 },
         { header: 'DEPÓSITO', key: 'dep', width: 15 },
-        { header: 'ALOCAÇÃO', key: 'aloc', width: 20 }
+        { header: 'ALOCAÇÃO', key: 'aloc', width: 20 },
       ];
 
       const linhaCabecalho = sheet.getRow(1);
@@ -55,15 +115,15 @@ async function gerarBackupExcel() {
         cell.font = { color: { argb: 'FFFFFFFF' }, bold: true };
         cell.alignment = { vertical: 'middle', horizontal: 'center' };
         cell.border = {
-          top: { style: 'thin' }, left: { style: 'thin' },
-          bottom: { style: 'thin' }, right: { style: 'thin' }
+          top: { style: 'thin' },
+          left: { style: 'thin' },
+          bottom: { style: 'thin' },
+          right: { style: 'thin' },
         };
       });
       linhaCabecalho.height = 25;
     };
 
-    // --- FUNÇÃO AUXILIAR ---
-    // Adiciona uma linha de dados na aba fornecida
     const adicionarItemNaAba = (sheet, item) => {
       sheet.addRow({
         sap: item.desenho_sap || '-',
@@ -82,49 +142,36 @@ async function gerarBackupExcel() {
         val: item.valor_unitario || 0,
         filial: item.filial_id || '-',
         dep: item.deposito || '-',
-        aloc: item.alocacao || '-'
+        aloc: item.alocacao || '-',
       });
     };
 
-    // PASSO 3: Lógica de Distribuição por Abas
     if (!filiais || filiais.length === 0) {
-      // Se não existirem filiais, criamos uma aba única por segurança
       console.log('⚠️ [BACKUP EXCEL] Nenhuma filial encontrada. A gerar aba única "Estoque Geral".');
       const sheetGeral = workbook.addWorksheet('Estoque Geral');
       configurarCabecalho(sheetGeral);
-      estoque.forEach(item => adicionarItemNaAba(sheetGeral, item));
+      for (const item of estoque) adicionarItemNaAba(sheetGeral, item);
     } else {
-      // Para cada filial, criamos uma aba nova
       for (const filial of filiais) {
-        const codigoFilial = filial.codigo || filial.id; 
-        
-        // workbook.addWorksheet cria a aba. Limitamos a 31 caracteres para evitar erros no Excel
+        const codigoFilial = filial.codigo || filial.id;
         const nomeAba = `Estoque ${codigoFilial}`.substring(0, 31);
         const sheetFilial = workbook.addWorksheet(nomeAba);
-        
         configurarCabecalho(sheetFilial);
 
-        // Filtramos os itens e adicionamos apenas os que pertencem a esta filial
-        const itensDestaFilial = estoque.filter(item => item.filial_id === codigoFilial);
-        itensDestaFilial.forEach(item => adicionarItemNaAba(sheetFilial, item));
+        const itensDestaFilial = porFilial.get(codigoFilial) || [];
+        for (const item of itensDestaFilial) adicionarItemNaAba(sheetFilial, item);
       }
 
-      // PASSO 4: Segurança para itens órfãos (sem filial registada)
-      const itensSemFilial = estoque.filter(item => !item.filial_id || item.filial_id.trim() === '');
-      if (itensSemFilial.length > 0) {
-        console.log(`⚠️ [BACKUP EXCEL] Encontrados ${itensSemFilial.length} itens sem filial atribuída.`);
+      if (semFilial.length > 0) {
+        console.log(`⚠️ [BACKUP EXCEL] Encontrados ${semFilial.length} itens sem filial atribuída.`);
         const sheetSemFilial = workbook.addWorksheet('Sem Filial');
         configurarCabecalho(sheetSemFilial);
-        itensSemFilial.forEach(item => adicionarItemNaAba(sheetSemFilial, item));
+        for (const item of semFilial) adicionarItemNaAba(sheetSemFilial, item);
       }
     }
 
-    // PASSO 5: Salvar o ficheiro
-    // Vai criar uma pasta "BackupsExcel" dentro da pasta "Servidor"
     const pastaDestino = path.join(__dirname, '../../BackupsExcel');
-    if (!fs.existsSync(pastaDestino)) {
-      fs.mkdirSync(pastaDestino, { recursive: true });
-    }
+    if (!fs.existsSync(pastaDestino)) fs.mkdirSync(pastaDestino, { recursive: true });
 
     const dataAtual = new Date();
     const dataFormatada = dataAtual.toISOString().replace(/T/, '_').replace(/:/g, '-').slice(0, 16);
@@ -132,9 +179,7 @@ async function gerarBackupExcel() {
     const caminhoCompleto = path.join(pastaDestino, nomeArquivo);
 
     await workbook.xlsx.writeFile(caminhoCompleto);
-    
     console.log(`✅ [BACKUP EXCEL] Concluído! Guardado em: ${caminhoCompleto}\n`);
-
   } catch (error) {
     console.error('❌ [BACKUP EXCEL] Erro ao gerar o Excel:', error.message);
   }
