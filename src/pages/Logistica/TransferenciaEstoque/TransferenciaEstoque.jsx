@@ -25,6 +25,17 @@ const obterNomeFilialCurto = (codigo) => {
   }
 };
 
+const valorSeguro = (v1, v2) => {
+  const isValid = v => v !== undefined && v !== null && String(v).trim() !== '' && String(v).trim() !== '-' && String(v).trim() !== 'null';
+  if (isValid(v1)) return v1;
+  if (isValid(v2)) return v2;
+  return '';
+};
+
+const passaNoFiltroPreparado = (valorItem, valoresPermitidos) => (
+  !valoresPermitidos || valoresPermitidos.has(String(valorItem))
+);
+
 export default function TransferenciaEstoque() {
   const { carregandoInicial, filiaisGlobais } = useContext(AuthContext);
   const { showAlert } = useAlert();
@@ -60,98 +71,132 @@ export default function TransferenciaEstoque() {
   }, [filiaisGlobais]);
 
   useEffect(() => {
-    if (carregandoInicial) return;
+    if (carregandoInicial) return undefined;
+
+    let ativo = true;
+    let timerAtualizacao = null;
+    let buscaEmAndamento = false;
+    let buscaPendente = false;
 
     const buscarTransferencias = async (silencioso = false) => {
-      try {
-        if (!silencioso) setCarregando(true);
-        
-        const [resultadoSol, resultadoEst] = await Promise.all([
-          apiFetch(`/solicitacoes/listar?limit=1000&t=${Date.now()}`),
-          apiFetch('/estoque/listar?rastreabilidade=true')
-        ]);
+      if (!ativo) return;
 
-        if (resultadoEst.sucesso) {
-          setEstoqueGlobal(resultadoEst.dados);
-        }
-
-        if (resultadoSol.sucesso) {
-          const transferencias = resultadoSol.dados.filter(
-            s => (
-              s.tipo === 'Material' || 
-              s.tipo === 'Transferencia WBS' || 
-              s.tipo === 'Transfer. WBS' || 
-              s.tipo === 'Crossdocking'
-            ) && 
-            (s.status === 'Em Separação' || s.status === 'Concluído') && 
-            (s.pl && s.pl !== '-' && s.pl !== '—')
-          );
-          setSolicitacoes(transferencias);
-        } else {
-          showAlert("Erro", resultadoSol.erro || "Falha ao carregar transferências.", "error");
-        }
-      } catch (error) {
-        if (!silencioso) showAlert("Erro de Conexão", "Não foi possível ligar ao servidor.", "error");
-      } finally {
-        if (!silencioso) setCarregando(false);
+      // Evita duas consultas completas simultâneas. Uma atualização recebida
+      // durante a consulta agenda apenas mais uma leitura ao final.
+      if (buscaEmAndamento) {
+        buscaPendente = true;
+        return;
       }
+
+      buscaEmAndamento = true;
+      if (!silencioso) setCarregando(true);
+
+      try {
+        do {
+          buscaPendente = false;
+
+          const [resultadoSol, resultadoEst] = await Promise.all([
+            apiFetch(`/solicitacoes/listar?limit=1000&t=${Date.now()}`),
+            apiFetch('/estoque/listar?rastreabilidade=true')
+          ]);
+
+          if (!ativo) return;
+
+          if (resultadoEst.sucesso) {
+            setEstoqueGlobal(resultadoEst.dados);
+          }
+
+          if (resultadoSol.sucesso) {
+            const transferencias = resultadoSol.dados.filter(
+              s => (
+                s.tipo === 'Material' ||
+                s.tipo === 'Transferencia WBS' ||
+                s.tipo === 'Transfer. WBS' ||
+                s.tipo === 'Crossdocking'
+              ) &&
+              (s.status === 'Em Separação' || s.status === 'Concluído') &&
+              (s.pl && s.pl !== '-' && s.pl !== '—')
+            );
+            setSolicitacoes(transferencias);
+          } else {
+            showAlert("Erro", resultadoSol.erro || "Falha ao carregar transferências.", "error");
+          }
+        } while (buscaPendente && ativo);
+      } catch (error) {
+        if (ativo && !silencioso) {
+          showAlert("Erro de Conexão", "Não foi possível ligar ao servidor.", "error");
+        }
+      } finally {
+        buscaEmAndamento = false;
+        if (ativo && !silencioso) setCarregando(false);
+
+        // Se chegou um evento enquanto a última leitura terminava, não perde
+        // a atualização: executa uma nova leitura silenciosa.
+        if (ativo && buscaPendente) {
+          buscarTransferencias(true);
+        }
+      }
+    };
+
+    const agendarAtualizacao = () => {
+      if (timerAtualizacao) clearTimeout(timerAtualizacao);
+      timerAtualizacao = setTimeout(() => {
+        timerAtualizacao = null;
+        buscarTransferencias(true);
+      }, 300);
     };
 
     buscarTransferencias();
 
     const SOCKET_URL = urlDoServidor();
     const socket = io(SOCKET_URL, { transports: ['websocket', 'polling'] });
-    
-    socket.on('solicitacoes_atualizadas', () => {
-      buscarTransferencias(true); 
-    });
+    socket.on('solicitacoes_atualizadas', agendarAtualizacao);
 
-    return () => socket.disconnect();
+    return () => {
+      ativo = false;
+      if (timerAtualizacao) clearTimeout(timerAtualizacao);
+      socket.disconnect();
+    };
   }, [carregandoInicial, showAlert]);
-
-  const passaNoFiltro = (valorItem, valorFiltro) => {
-    if (!valorFiltro) return true;
-    const tagsArray = String(valorFiltro).split(',');
-    return tagsArray.includes(String(valorItem));
-  };
 
   const handleLimparFiltros = () => {
     setFiltrosAvancados({ filial: '', tipo: '', ps: '', pl: '', solicitante: '', wbs: '' });
   };
 
+  const filtrosAvancadosPreparados = useMemo(() => ({
+    filial: filtrosAvancados.filial ? new Set(String(filtrosAvancados.filial).split(',')) : null,
+    tipo: filtrosAvancados.tipo ? new Set(String(filtrosAvancados.tipo).split(',')) : null,
+    ps: filtrosAvancados.ps ? new Set(String(filtrosAvancados.ps).split(',')) : null,
+    pl: filtrosAvancados.pl ? new Set(String(filtrosAvancados.pl).split(',')) : null,
+    solicitante: filtrosAvancados.solicitante ? new Set(String(filtrosAvancados.solicitante).split(',')) : null,
+    wbs: filtrosAvancados.wbs ? new Set(String(filtrosAvancados.wbs).split(',')) : null
+  }), [filtrosAvancados]);
+
   const transferenciasFiltradas = useMemo(() => {
-    let filtradas = solicitacoes;
+    const termo = termoBusca ? termoBusca.toLowerCase() : '';
 
-    // Filtro Rápido
-    if (filtroOrigem !== 'TODAS') {
-      filtradas = filtradas.filter(sol => sol.filial === filtroOrigem);
-    }
+    // Os filtros rápido, textual e avançado são aplicados em uma só passagem.
+    return solicitacoes.filter(sol => {
+      if (filtroOrigem !== 'TODAS' && sol.filial !== filtroOrigem) return false;
 
-    // Filtro de Texto
-    if (termoBusca) {
-      const termo = termoBusca.toLowerCase();
-      filtradas = filtradas.filter(sol => {
-        return (
-          (sol.ps && sol.ps.toLowerCase().includes(termo)) ||
-          (sol.pl && sol.pl.toLowerCase().includes(termo)) ||
-          (sol.solicitante && sol.solicitante.toLowerCase().includes(termo)) ||
-          (sol.filial && sol.filial.toLowerCase().includes(termo)) ||
-          (sol.wbs && sol.wbs.toLowerCase().includes(termo))
-        );
-      });
-    }
+      if (termo && !(
+        (sol.ps && sol.ps.toLowerCase().includes(termo)) ||
+        (sol.pl && sol.pl.toLowerCase().includes(termo)) ||
+        (sol.solicitante && sol.solicitante.toLowerCase().includes(termo)) ||
+        (sol.filial && sol.filial.toLowerCase().includes(termo)) ||
+        (sol.wbs && sol.wbs.toLowerCase().includes(termo))
+      )) return false;
 
-    // ✨ Filtros Avançados
-    return filtradas.filter(sol => {
-      if (!passaNoFiltro(sol.filial, filtrosAvancados.filial)) return false;
-      if (!passaNoFiltro(sol.tipo, filtrosAvancados.tipo)) return false;
-      if (!passaNoFiltro(sol.ps, filtrosAvancados.ps)) return false;
-      if (!passaNoFiltro(sol.pl, filtrosAvancados.pl)) return false;
-      if (!passaNoFiltro(sol.solicitante, filtrosAvancados.solicitante)) return false;
-      if (!passaNoFiltro(sol.wbs, filtrosAvancados.wbs)) return false;
+      if (!passaNoFiltroPreparado(sol.filial, filtrosAvancadosPreparados.filial)) return false;
+      if (!passaNoFiltroPreparado(sol.tipo, filtrosAvancadosPreparados.tipo)) return false;
+      if (!passaNoFiltroPreparado(sol.ps, filtrosAvancadosPreparados.ps)) return false;
+      if (!passaNoFiltroPreparado(sol.pl, filtrosAvancadosPreparados.pl)) return false;
+      if (!passaNoFiltroPreparado(sol.solicitante, filtrosAvancadosPreparados.solicitante)) return false;
+      if (!passaNoFiltroPreparado(sol.wbs, filtrosAvancadosPreparados.wbs)) return false;
+
       return true;
     });
-  }, [solicitacoes, termoBusca, filtroOrigem, filtrosAvancados]);
+  }, [solicitacoes, termoBusca, filtroOrigem, filtrosAvancadosPreparados]);
 
   useEffect(() => {
     setPaginaAtual(1);
@@ -165,7 +210,10 @@ export default function TransferenciaEstoque() {
   }, [transferenciasFiltradas.length, totalPaginas, paginaAtual]);
 
   const indexInicio = (paginaAtual - 1) * itensPorPagina;
-  const transferenciasPaginadas = transferenciasFiltradas.slice(indexInicio, indexInicio + itensPorPagina);
+  const transferenciasPaginadas = useMemo(
+    () => transferenciasFiltradas.slice(indexInicio, indexInicio + itensPorPagina),
+    [transferenciasFiltradas, indexInicio]
+  );
 
   const toggleSelecao = (idOriginal) => {
     const novoSet = new Set(selecionadosIds);
@@ -186,25 +234,26 @@ export default function TransferenciaEstoque() {
     setSelecionadosIds(new Set());
   };
 
+  // Índice O(1) por ID: evita percorrer todo o estoque para cada item selecionado.
+  const estoquePorId = useMemo(() => {
+    const indice = new Map();
+    estoqueGlobal.forEach(registro => indice.set(registro.id, registro));
+    return indice;
+  }, [estoqueGlobal]);
+
   const itensConsolidados = useMemo(() => {
     const itens = [];
     solicitacoes.forEach(sol => {
       const idReal = sol.idOriginal || sol.id;
       if (selecionadosIds.has(idReal) && sol.itens) {
+        const partesWBS = sol.wbs && sol.wbs.includes('➔') ? sol.wbs.split('➔') : null;
+        const origemWBS = partesWBS ? partesWBS[0]?.trim() : '-';
+        const destinoWBS = partesWBS ? partesWBS[1]?.trim() : sol.wbs;
+
         sol.itens.forEach(item => {
-          const origemWBS = sol.wbs && sol.wbs.includes('➔') ? sol.wbs.split('➔')[0]?.trim() : '-';
-          const destinoWBS = sol.wbs && sol.wbs.includes('➔') ? sol.wbs.split('➔')[1]?.trim() : sol.wbs;
-          
-          const itemFisico = (item.estoque_id && estoqueGlobal.length > 0)
-            ? estoqueGlobal.find(e => e.id === item.estoque_id)
+          const itemFisico = item.estoque_id
+            ? (estoquePorId.get(item.estoque_id) || null)
             : null;
-            
-          const valorSeguro = (v1, v2) => {
-             const isValid = v => v !== undefined && v !== null && String(v).trim() !== '' && String(v).trim() !== '-' && String(v).trim() !== 'null';
-             if (isValid(v1)) return v1;
-             if (isValid(v2)) return v2;
-             return '';
-          };
 
           itens.push({
             ...item,
@@ -233,7 +282,7 @@ export default function TransferenciaEstoque() {
       }
     });
     return itens;
-  }, [solicitacoes, selecionadosIds, estoqueGlobal]);
+  }, [solicitacoes, selecionadosIds, estoquePorId]);
 
   const exportarExcel = async () => {
     if (itensConsolidados.length === 0) return;
