@@ -1,7 +1,7 @@
 // =================================================================
 // ARQUIVO: src/pages/Logistica/VisaoGeralEstoque/VisaoGeralEstoque.jsx
 // =================================================================
-import React, { useState, useEffect, useContext } from 'react';
+import React, { useState, useEffect, useContext, useMemo } from 'react';
 import { Search, Loader2, PackageOpen, X, History, Download, DollarSign, ChevronLeft, ChevronRight, Filter } from 'lucide-react';
 import { AuthContext } from '../../../contexts/AuthContext';
 import { useAlert } from '../../../contexts/AlertContext';
@@ -13,6 +13,27 @@ import ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
 import { io } from 'socket.io-client';
 import './VisaoGeralEstoque.css';
+
+// Função pura compartilhada pela filtragem memoizada da Visão Geral.
+const verificaFiltroAvancado = (valorItem, valorFiltro) => {
+  if (!valorFiltro) return true;
+
+  // Se for Intervalo (Range) ex: "123 - 456"
+  if (valorFiltro.includes(' - ')) {
+    const [de, ate] = valorFiltro.split(' - ');
+    const val = String(valorItem).toUpperCase();
+    const limiteInf = de ? String(de).toUpperCase() : null;
+    const limiteSup = ate ? String(ate).toUpperCase() : null;
+
+    if (limiteInf && limiteSup) return val >= limiteInf && val <= limiteSup;
+    if (limiteInf) return val >= limiteInf;
+    if (limiteSup) return val <= limiteSup;
+  }
+
+  // Se forem Múltiplas Tags separadas por vírgula
+  const tagsArray = valorFiltro.split(',');
+  return tagsArray.includes(String(valorItem));
+};
 
 export default function VisaoGeralEstoque({ perfil }) {
   const { estoqueAtual, filiaisGlobais, usuario } = useContext(AuthContext);
@@ -94,13 +115,21 @@ export default function VisaoGeralEstoque({ perfil }) {
     const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:3001';
     const SOCKET_URL = API_URL.replace(/\/api\/?$/, ''); 
     const socket = io(SOCKET_URL, { transports: ['websocket', 'polling'] });
-    
+    let timerAtualizacao = null;
+
     socket.on('estoque_atualizado', () => {
       console.log('⚡ Saldo de estoque alterado! Atualizando números...');
-      buscarEstoque();
+      if (timerAtualizacao) clearTimeout(timerAtualizacao);
+      timerAtualizacao = setTimeout(() => {
+        timerAtualizacao = null;
+        buscarEstoque();
+      }, 250);
     });
 
-    return () => socket.disconnect();
+    return () => {
+      if (timerAtualizacao) clearTimeout(timerAtualizacao);
+      socket.disconnect();
+    };
   }, [estoqueAtual, showAlert]);
 
   const handleDuploCliqueItem = async (item) => {
@@ -230,84 +259,92 @@ export default function VisaoGeralEstoque({ perfil }) {
     );
   };
 
-  const verificaFiltroAvancado = (valorItem, valorFiltro) => {
-    if (!valorFiltro) return true;
-    
-    // Se for Intervalo (Range) ex: "123 - 456"
-    if (valorFiltro.includes(' - ')) {
-      const [de, ate] = valorFiltro.split(' - ');
-      const val = String(valorItem).toUpperCase();
-      const limiteInf = de ? String(de).toUpperCase() : null;
-      const limiteSup = ate ? String(ate).toUpperCase() : null;
+  // Índice de texto calculado apenas quando os dados do estoque mudam.
+  // Evita executar toLowerCase em vários campos de todos os materiais a cada tecla.
+  const estoqueIndexado = useMemo(() => estoque.map((item) => ({
+    item,
+    textoPesquisa: [
+      item.desenho_sap,
+      item.fabricante,
+      item.fabricante_manual,
+      item.descricao,
+      item.wbs,
+      item.fornecedor,
+      item.nf_entrada,
+      item.nome_projeto,
+      item.referencia,
+    ]
+      .filter(Boolean)
+      .map((valor) => String(valor).toLowerCase())
+      .join('\u0000'),
+  })), [estoque]);
 
-      if (limiteInf && limiteSup) return val >= limiteInf && val <= limiteSup;
-      if (limiteInf) return val >= limiteInf;
-      if (limiteSup) return val <= limiteSup;
-    }
-    
-    // Se forem Múltiplas Tags separadas por vírgula
-    const tagsArray = valorFiltro.split(',');
-    return tagsArray.includes(String(valorItem));
-  };
-
-  // ✨ APLICAÇÃO DE TODOS OS FILTROS AO MESMO TEMPO
-  const estoqueFiltrado = estoque.filter(item => {
-    // 1. Filtro da Filial Global (Header)
-    if (estoqueAtual && estoqueAtual !== 'TODOS') {
-      const filialDoItem = item.filial_id || item.filial;
-      if (filialDoItem !== estoqueAtual) return false;
-    }
-
-    // 2. Filtros Avançados (Modal)
-    const fab = item.fabricante || item.fabricante_manual || '';
-    if (!verificaFiltroAvancado(item.desenho_sap, filtrosAvancados.sap)) return false;
-    if (!verificaFiltroAvancado(item.wbs, filtrosAvancados.wbs)) return false;
-    if (!verificaFiltroAvancado(item.nf_entrada, filtrosAvancados.nf)) return false;
-    if (!verificaFiltroAvancado(item.documento_compras, filtrosAvancados.pedido)) return false;
-    if (!verificaFiltroAvancado(fab, filtrosAvancados.fabricante)) return false;
-    if (!verificaFiltroAvancado(item.fornecedor, filtrosAvancados.fornecedor)) return false;
-    
-    // ✨ NOVO: Aplica a lógica matemática para o filtro da Referência
-    if (!verificaFiltroAvancado(item.referencia, filtrosAvancados.referencia)) return false;
-
-    // Status do Saldo (Especial do Modal)
-    if (filtrosAvancados.status_saldo !== 'TODOS') {
-      const reservado = Number(item.quantidade_reservada) || 0;
-      const saldoAtual = Number(item.quantidade_disponivel) || 0;
-      const saldoLivre = Math.max(0, saldoAtual - reservado);
-
-      if (filtrosAvancados.status_saldo === 'COM_SALDO' && saldoLivre <= 0) return false;
-      if (filtrosAvancados.status_saldo === 'ZERADOS' && saldoLivre > 0) return false;
-      if (filtrosAvancados.status_saldo === 'TRANSFERENCIAS' && !item.is_transferencia && !item.isTransferencia) return false;
-    }
-
-    // 3. Pesquisa Rápida por Texto
-    if (!termoPesquisa) return true;
+  // Filtragem e indicadores são calculados juntos e só quando um dado relevante
+  // muda. Abrir modais, editar uma célula ou mudar de página não percorre os
+  // aproximadamente 22 mil registros novamente.
+  const {
+    estoqueFiltrado,
+    kpiTotalItens,
+    kpiReservados,
+    kpiDisponiveis,
+    kpiValorTotal,
+  } = useMemo(() => {
+    const filtrados = [];
+    let totalItens = 0;
+    let totalReservados = 0;
+    let valorTotal = 0;
     const termo = termoPesquisa.toLowerCase();
-    return (
-      (item.desenho_sap && item.desenho_sap.toLowerCase().includes(termo)) ||
-      (item.fabricante && item.fabricante.toLowerCase().includes(termo)) || 
-      (item.fabricante_manual && item.fabricante_manual.toLowerCase().includes(termo)) || 
-      (item.descricao && item.descricao.toLowerCase().includes(termo)) ||
-      (item.wbs && item.wbs.toLowerCase().includes(termo)) ||
-      (item.fornecedor && item.fornecedor.toLowerCase().includes(termo)) ||
-      (item.nf_entrada && item.nf_entrada.toLowerCase().includes(termo)) ||
-      (item.nome_projeto && item.nome_projeto.toLowerCase().includes(termo)) ||
-      // ✨ Permite pesquisar por referência na barra de pesquisa rápida também
-      (item.referencia && item.referencia.toLowerCase().includes(termo)) 
-    );
-  });
+    const filtros = filtrosAvancados;
 
-  const kpiTotalItens = estoqueFiltrado.reduce((acc, item) => acc + (Number(item.quantidade_disponivel) || 0), 0);
-  const kpiReservados = estoqueFiltrado.reduce((acc, item) => acc + (Number(item.quantidade_reservada) || 0), 0);
-  
-  const kpiDisponiveis = Math.max(0, kpiTotalItens - kpiReservados);
-  
-  const kpiValorTotal = estoqueFiltrado.reduce((acc, item) => {
-    const qtd = Number(item.quantidade_disponivel) || 0;
-    const valor = Number(item.valor_unitario) || 0;
-    return acc + (qtd * valor);
-  }, 0);
+    for (const registro of estoqueIndexado) {
+      const item = registro.item;
+
+      // 1. Filtro da Filial Global (Header)
+      if (estoqueAtual && estoqueAtual !== 'TODOS') {
+        const filialDoItem = item.filial_id || item.filial;
+        if (filialDoItem !== estoqueAtual) continue;
+      }
+
+      // 2. Filtros Avançados (Modal)
+      const fab = item.fabricante || item.fabricante_manual || '';
+      if (!verificaFiltroAvancado(item.desenho_sap, filtros.sap)) continue;
+      if (!verificaFiltroAvancado(item.wbs, filtros.wbs)) continue;
+      if (!verificaFiltroAvancado(item.nf_entrada, filtros.nf)) continue;
+      if (!verificaFiltroAvancado(item.documento_compras, filtros.pedido)) continue;
+      if (!verificaFiltroAvancado(fab, filtros.fabricante)) continue;
+      if (!verificaFiltroAvancado(item.fornecedor, filtros.fornecedor)) continue;
+      if (!verificaFiltroAvancado(item.referencia, filtros.referencia)) continue;
+
+      // Status do Saldo (Especial do Modal)
+      if (filtros.status_saldo !== 'TODOS') {
+        const reservado = Number(item.quantidade_reservada) || 0;
+        const saldoAtual = Number(item.quantidade_disponivel) || 0;
+        const saldoLivre = Math.max(0, saldoAtual - reservado);
+
+        if (filtros.status_saldo === 'COM_SALDO' && saldoLivre <= 0) continue;
+        if (filtros.status_saldo === 'ZERADOS' && saldoLivre > 0) continue;
+        if (filtros.status_saldo === 'TRANSFERENCIAS' && !item.is_transferencia && !item.isTransferencia) continue;
+      }
+
+      // 3. Pesquisa Rápida por Texto
+      if (termo && !registro.textoPesquisa.includes(termo)) continue;
+
+      filtrados.push(item);
+      const quantidade = Number(item.quantidade_disponivel) || 0;
+      const reservado = Number(item.quantidade_reservada) || 0;
+      totalItens += quantidade;
+      totalReservados += reservado;
+      valorTotal += quantidade * (Number(item.valor_unitario) || 0);
+    }
+
+    return {
+      estoqueFiltrado: filtrados,
+      kpiTotalItens: totalItens,
+      kpiReservados: totalReservados,
+      kpiDisponiveis: Math.max(0, totalItens - totalReservados),
+      kpiValorTotal: valorTotal,
+    };
+  }, [estoqueIndexado, estoqueAtual, filtrosAvancados, termoPesquisa]);
 
   const formatarQtd = (num) => new Intl.NumberFormat('pt-BR').format(num);
 
@@ -318,7 +355,10 @@ export default function VisaoGeralEstoque({ perfil }) {
   const totalPaginas = Math.max(1, Math.ceil(estoqueFiltrado.length / itensPorPagina));
   const indexPrimeiroItem = (paginaAtual - 1) * itensPorPagina;
   const indexUltimoItem = Math.min(paginaAtual * itensPorPagina, estoqueFiltrado.length);
-  const estoquePaginado = estoqueFiltrado.slice(indexPrimeiroItem, paginaAtual * itensPorPagina);
+  const estoquePaginado = useMemo(
+    () => estoqueFiltrado.slice(indexPrimeiroItem, paginaAtual * itensPorPagina),
+    [estoqueFiltrado, indexPrimeiroItem, paginaAtual, itensPorPagina]
+  );
 
   const handleExportarExcel = async () => {
     showLoading("A Gerar Excel", "Por favor, aguarde enquanto compilamos os dados do estoque...");
