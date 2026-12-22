@@ -22,6 +22,7 @@ const { performance } = require('perf_hooks');
 const { Server } = require('socket.io');
 const db = require('./src/db');
 const estoqueService = require('./src/services/estoqueService');
+const solicitacoesService = require('./src/services/solicitacoesService');
 
 const PORT_API = process.env.PORT_API || 3002;
 const PORT_FRONT = process.env.PORT_FRONT || 8083;
@@ -215,6 +216,8 @@ app.get('/api/monitor/metrics', async (req, res) => {
     bancoConsultas: db.obterMetricasConsultas(),
     // Separa busca no banco, calculo de reservas e custo da resposta HTTP.
     estoqueDesempenho: estoqueService.obterMetricasDesempenhoEstoque(),
+    // Diagnostico por etapa das criacoes de solicitacoes (inclui espera na fila).
+    solicitacoesCriacaoDesempenho: solicitacoesService.obterMetricasDesempenhoCriacaoSolicitacao(),
     uptimeSegundos: Math.floor(process.uptime()),
     erroBanco,
   });
