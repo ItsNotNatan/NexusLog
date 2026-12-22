@@ -426,6 +426,33 @@ const solicitacaoParaFront = (r) => ({
   updated_at: db.dt(r.updated_at),
 });
 
+// A listagem e o detalhe devolvem um DTO explicito ao frontend. Buscar todos
+// os campos da solicitacao no PocketBase transfere dados que nao entram nessa
+// resposta. Mantemos todos os campos efetivamente usados abaixo, inclusive os
+// campos de filtro/ordenacao (a projecao nao altera a busca no banco).
+const CAMPOS_SOLICITACAO_RESPOSTA = [
+  'id',
+  'ps',
+  'tipo',
+  'documento_compras',
+  'nome_solicitante',
+  'wbs_destino',
+  'wbs_origem',
+  'pl',
+  'filial_origem_id',
+  'destino',
+  'created_at',
+  'data_necessidade',
+  'data_aprovacao_pl',
+  'prazo_finalizacao_pl',
+  'updated_at',
+  'data_entrega',
+  'status',
+  'observacoes',
+  'observacoes_logistica',
+  'entrega_urgente',
+].join(',');
+
 const gerarPS = () => {
   const dataAtual = new Date().toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' }).substring(0, 10).replace(/\//g, '');
   const numeroAleatorio = Math.floor(1000 + Math.random() * 9000);
@@ -590,6 +617,7 @@ const listarSolicitacoes = async (page = 1, limit = 10, busca = '', tipo = '', f
   const resultado = await db.pagina('solicitacoes', page, limit, {
     filter: condicoes.length ? db.f(condicoes.join(' && '), parametros) : '',
     sort: '-created_at',
+    fields: CAMPOS_SOLICITACAO_RESPOSTA,
   });
 
   const solicitacoes = resultado.items;
@@ -602,17 +630,38 @@ const listarSolicitacoes = async (page = 1, limit = 10, busca = '', tipo = '', f
     ? { fields: 'id,solicitacao_id' } 
     : {};
 
+  // Itens e anexos fazem parte da resposta da listagem e continuam sendo
+  // carregados para todas as solicitações da página, em lote por IDs.
+  // PL e NF são dependências condicionais: só consultamos as solicitações
+  // que realmente podem precisar desses dados para montar o DTO.
+  const idsSemPL = solicitacoes
+    .filter((solicitacao) => !solicitacao.pl)
+    .map((solicitacao) => solicitacao.id);
+
+  // Neste serviço, o registro da coleção notas_fiscais é criado pelo fluxo
+  // de Crossdocking. Para os demais tipos, nfCrossdocking continua vindo do
+  // campo nf_entrada do primeiro item, exatamente como no fallback anterior.
+  const idsCrossdockings = solicitacoes
+    .filter((solicitacao) => solicitacao.tipo === 'Crossdocking')
+    .map((solicitacao) => solicitacao.id);
+
   const [itens, anexos, packingLists, notasFiscais] = await Promise.all([
     db.listarPorIds('solicitacoes_itens', 'solicitacao_id', ids, opcoesItens),
     db.listarPorIds('anexos', 'solicitacao_id', ids, opcoesAnexos),
-    // Na listagem, apenas o numero da PL e utilizado para montar a resposta.
-    db.listarPorIds('packing_lists', 'solicitacao_id', ids, {
-      fields: 'id,solicitacao_id,numero_pl',
-    }),
-    // Na listagem, apenas o numero da NF e utilizado para montar a resposta.
-    db.listarPorIds('notas_fiscais', 'solicitacao_id', ids, {
-      fields: 'id,solicitacao_id,numero_nf',
-    }),
+    // Se todas as solicitações já possuem PL no registro principal, não há
+    // motivo para consultar packing_lists. Se houver ausência, busca somente
+    // os IDs que precisam do fallback.
+    idsSemPL.length > 0
+      ? db.listarPorIds('packing_lists', 'solicitacao_id', idsSemPL, {
+          fields: 'id,solicitacao_id,numero_pl',
+        })
+      : Promise.resolve([]),
+    // A busca de NF fica restrita aos Crossdockings da página.
+    idsCrossdockings.length > 0
+      ? db.listarPorIds('notas_fiscais', 'solicitacao_id', idsCrossdockings, {
+          fields: 'id,solicitacao_id,numero_nf',
+        })
+      : Promise.resolve([]),
   ]);
 
   const agrupar = (lista) => {
@@ -703,7 +752,9 @@ const listarSolicitacoes = async (page = 1, limit = 10, busca = '', tipo = '', f
 };
 
 const obterSolicitacaoDetalhada = async (id) => {
-  const registro = await db.porId('solicitacoes', id);
+  const registro = await db.porId('solicitacoes', id, {
+    fields: CAMPOS_SOLICITACAO_RESPOSTA,
+  });
   if (!registro) return null;
 
   const sol = solicitacaoParaFront(registro);
