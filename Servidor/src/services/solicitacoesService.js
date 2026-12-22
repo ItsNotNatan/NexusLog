@@ -325,6 +325,10 @@ const validarAprovacaoEstoque = async (solicitacao) => {
       reservasConhecidas: reservas,
       bloquearTransferidos: ['Transferencia WBS', 'Transfer. WBS'].includes(solicitacao.tipo),
     });
+
+    // A aprovação reutiliza os mesmos itens e o estoque já lidos/validados.
+    // Isso evita buscar os itens novamente e permite resolver vínculos em lote.
+    return { estoqueFilial, itens };
   }
 
   return true;
@@ -1036,8 +1040,9 @@ const atualizarStatus = async (id, statusRecebido, motivoRecusa, numeroPL) =>
 
   // A aprovação só pode começar depois de confirmar, no servidor, que o saldo
   // continua livre. Se falhar, nem o status nem o PL são alterados.
+  let contextoAprovacaoEstoque = null;
   if (acabouDeSerAprovado) {
-    await validarAprovacaoEstoque(solicitacao);
+    contextoAprovacaoEstoque = await validarAprovacaoEstoque(solicitacao);
   }
 
   if (foiAprovado && !solicitacao.data_aprovacao_pl) {
@@ -1414,36 +1419,88 @@ const atualizarStatus = async (id, statusRecebido, motivoRecusa, numeroPL) =>
     // Robótica e General Stock não movimentam o estoque físico.
     // =========================================================================
     else if (solicitacao.tipo === 'Material' || solicitacao.tipo === 'Transferencia WBS') {
-      const itensPedidos = await db.listar('solicitacoes_itens', { filter: db.f('solicitacao_id = {:sid}', { sid: id }) });
+      // A validação já carregou os itens completos e o estoque da filial.
+      // Reutilizamos esses dados e buscamos, em lote, apenas os IDs explícitos
+      // para manter a leitura do saldo tão atual quanto possível.
+      const itensPedidos = Array.isArray(contextoAprovacaoEstoque?.itens)
+        ? contextoAprovacaoEstoque.itens
+        : await db.listar('solicitacoes_itens', {
+            filter: db.f('solicitacao_id = {:sid}', { sid: id }),
+          });
+
+      const idsEstoqueVinculados = [...new Set(
+        itensPedidos.map((item) => item.estoque_id).filter(Boolean).map(String)
+      )];
+      const registrosEstoqueVinculados = idsEstoqueVinculados.length > 0
+        ? await db.listarPorIds('estoque', 'id', idsEstoqueVinculados)
+        : [];
+      const estoquePorId = new Map(
+        registrosEstoqueVinculados.map((registro) => [String(registro.id), registro])
+      );
+
+      // Para itens sem vínculo (ou com vínculo antigo/inválido), usamos a lista
+      // já carregada na validação, em vez de consultar a filial dentro do loop.
+      let candidatosEstoque = Array.isArray(contextoAprovacaoEstoque?.estoqueFilial)
+        ? contextoAprovacaoEstoque.estoqueFilial.map((registro) =>
+            estoquePorId.get(String(registro.id)) || registro
+          )
+        : null;
+
+      if (!candidatosEstoque && itensPedidos.some((item) => {
+        const estoqueId = String(item.estoque_id || '');
+        return !estoqueId || !estoquePorId.has(estoqueId);
+      })) {
+        candidatosEstoque = await db.listar('estoque', {
+          filter: db.f('filial_id = {:filial}', { filial: solicitacao.filial_origem_id }),
+        });
+      }
+
+      if (candidatosEstoque) {
+        // Compartilha as mesmas referências locais: se dois itens apontarem
+        // para o mesmo material, o segundo verá o saldo atualizado pelo primeiro.
+        candidatosEstoque = candidatosEstoque.map((registro) => {
+          const idEstoque = String(registro.id);
+          const registroAtual = estoquePorId.get(idEstoque) || registro;
+          if (!estoquePorId.has(idEstoque)) estoquePorId.set(idEstoque, registroAtual);
+          return registroAtual;
+        });
+      }
 
       for (const item of itensPedidos) {
-        let estoqueFisico = null;
-
-        if (item.estoque_id) estoqueFisico = await db.porId('estoque', item.estoque_id);
+        let estoqueFisico = item.estoque_id
+          ? estoquePorId.get(String(item.estoque_id)) || null
+          : null;
 
         if (!estoqueFisico) {
           const sapItem = normalizar(item.desenho_sap_manual);
           const pnItem = normalizar(item.part_number_manual);
-          const candidatosEstoque = await db.listar('estoque', { filter: db.f('filial_id = {:filial}', { filial: solicitacao.filial_origem_id }) });
+          const listaCandidatos = candidatosEstoque || [];
 
-          estoqueFisico = candidatosEstoque.find(e => {
+          estoqueFisico = listaCandidatos.find((e) => {
             const sapE = normalizar(e.desenho_sap);
             const pnE = normalizar(e.part_number);
             return (sapE && sapE !== '-' && sapE === sapItem) || (pnE && pnE !== '-' && pnE === pnItem);
-          });
+          }) || null;
 
-          if (estoqueFisico) await db.atualizar('solicitacoes_itens', item.id, { estoque_id: estoqueFisico.id });
+          if (estoqueFisico) {
+            estoquePorId.set(String(estoqueFisico.id), estoqueFisico);
+            await db.atualizar('solicitacoes_itens', item.id, { estoque_id: estoqueFisico.id });
+          }
         }
 
         if (!estoqueFisico) continue;
 
         const saldoAtual = Number(estoqueFisico.quantidade_disponivel || 0);
-        const quantidadeRetirada = Number(item.quantidade_solicitada || 0); 
-
+        const quantidadeRetirada = Number(item.quantidade_solicitada || 0);
         const novoSaldo = Math.max(0, saldoAtual - quantidadeRetirada);
         const novoStatusEstoque = novoSaldo <= 0 ? 'Zerado' : 'Disponível';
 
-        await db.atualizar('estoque', estoqueFisico.id, { quantidade_disponivel: novoSaldo, status: novoStatusEstoque });
+        await db.atualizar('estoque', estoqueFisico.id, {
+          quantidade_disponivel: novoSaldo,
+          status: novoStatusEstoque,
+        });
+        estoqueFisico.quantidade_disponivel = novoSaldo;
+        estoqueFisico.status = novoStatusEstoque;
 
         if (solicitacao.tipo === 'Transferencia WBS') {
           await db.criar('estoque', {
@@ -1495,10 +1552,42 @@ const atualizarStatus = async (id, statusRecebido, motivoRecusa, numeroPL) =>
       }
 
       if (deveDevolverAoEstoque) {
-        const itensReintegracao = await db.listar('solicitacoes_itens', { filter: db.f('solicitacao_id = {:sid}', { sid: id }) });
+        const itensReintegracao = await db.listar('solicitacoes_itens', {
+          filter: db.f('solicitacao_id = {:sid}', { sid: id }),
+        });
+        const idsEstoqueReintegracao = [...new Set(
+          itensReintegracao.map((item) => item.estoque_id).filter(Boolean).map(String)
+        )];
+        const registrosEstoqueReintegracao = idsEstoqueReintegracao.length > 0
+          ? await db.listarPorIds('estoque', 'id', idsEstoqueReintegracao)
+          : [];
+        const estoquePorIdReintegracao = new Map(
+          registrosEstoqueReintegracao.map((registro) => [String(registro.id), registro])
+        );
+        const candidatosAmarelosPorFilial = new Map();
+
+        const obterCandidatosAmarelos = async (filialId) => {
+          const chaveFilial = String(filialId || '');
+          if (!candidatosAmarelosPorFilial.has(chaveFilial)) {
+            const registros = await db.listar('estoque', {
+              filter: db.f('is_transferencia = true && filial_id = {:filial}', { filial: chaveFilial }),
+            });
+            const compartilhados = registros.map((registro) => {
+              const idEstoque = String(registro.id);
+              const registroAtual = estoquePorIdReintegracao.get(idEstoque) || registro;
+              if (!estoquePorIdReintegracao.has(idEstoque)) {
+                estoquePorIdReintegracao.set(idEstoque, registroAtual);
+              }
+              return registroAtual;
+            });
+            candidatosAmarelosPorFilial.set(chaveFilial, compartilhados);
+          }
+          return candidatosAmarelosPorFilial.get(chaveFilial);
+        };
+
         for (const item of itensReintegracao) {
           if (!item.estoque_id) continue;
-          let estoqueAtual = await db.porId('estoque', item.estoque_id);
+          let estoqueAtual = estoquePorIdReintegracao.get(String(item.estoque_id)) || null;
           const quantidadeDevolvida = Number(item.quantidade_solicitada || 0);
 
           if (!estoqueAtual) {
@@ -1515,19 +1604,26 @@ const atualizarStatus = async (id, statusRecebido, motivoRecusa, numeroPL) =>
                 receb_nf: item.receb_nf || '', valor_unitario: item.valor_unitario_manual || 0,
                 centro: item.centro || '', deposito: item.deposito || ''
               });
-              estoqueAtual = novaLinha; 
+              estoqueAtual = novaLinha;
+              estoquePorIdReintegracao.set(String(novaLinha.id), novaLinha);
               await db.atualizar('solicitacoes_itens', item.id, { estoque_id: novaLinha.id });
             } catch (e) { continue; }
           } else {
-            await db.atualizar('estoque', estoqueAtual.id, { quantidade_disponivel: Number(estoqueAtual.quantidade_disponivel || 0) + quantidadeDevolvida, status: 'Disponível' });
+            const novaQuantidade = Number(estoqueAtual.quantidade_disponivel || 0) + quantidadeDevolvida;
+            await db.atualizar('estoque', estoqueAtual.id, {
+              quantidade_disponivel: novaQuantidade,
+              status: 'Disponível',
+            });
+            estoqueAtual.quantidade_disponivel = novaQuantidade;
+            estoqueAtual.status = 'Disponível';
           }
 
           if (wbsDestinoTransferencia) {
             const sapOrigin = normalizar(estoqueAtual.desenho_sap);
             const pnOrigin = normalizar(estoqueAtual.part_number);
             const wbsDestinoLimpo = normalizar(wbsDestinoTransferencia);
-            const candidatosAmarelos = await db.listar('estoque', { filter: db.f('is_transferencia = true && filial_id = {:filial}', { filial: estoqueAtual.filial_id || '' }) });
-            const linhaAmarela = candidatosAmarelos.find(e => {
+            const candidatosAmarelos = await obterCandidatosAmarelos(estoqueAtual.filial_id || '');
+            const linhaAmarela = candidatosAmarelos.find((e) => {
               const bateWbs = normalizar(e.wbs) === wbsDestinoLimpo;
               const bateSapPn = (normalizar(e.desenho_sap) === sapOrigin) || (normalizar(e.part_number) === pnOrigin);
               return bateWbs && bateSapPn;
@@ -1535,7 +1631,13 @@ const atualizarStatus = async (id, statusRecebido, motivoRecusa, numeroPL) =>
 
             if (linhaAmarela) {
               const novoSaldoAmarelo = Math.max(0, Number(linhaAmarela.quantidade_disponivel || 0) - quantidadeDevolvida);
-              await db.atualizar('estoque', linhaAmarela.id, { quantidade_disponivel: novoSaldoAmarelo, status: novoSaldoAmarelo <= 0 ? 'Zerado' : 'Disponível' });
+              const novoStatusAmarelo = novoSaldoAmarelo <= 0 ? 'Zerado' : 'Disponível';
+              await db.atualizar('estoque', linhaAmarela.id, {
+                quantidade_disponivel: novoSaldoAmarelo,
+                status: novoStatusAmarelo,
+              });
+              linhaAmarela.quantidade_disponivel = novoSaldoAmarelo;
+              linhaAmarela.status = novoStatusAmarelo;
             }
           }
         }
