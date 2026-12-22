@@ -4,6 +4,87 @@
 // =================================================================
 const db = require('../db');
 const estoqueService = require('./estoqueService');
+const { performance } = require('perf_hooks');
+
+
+
+// -------------------------------------------------------------------
+// Diagnostico de desempenho da criacao de solicitacoes.
+// Armazena somente tempos, tipo e quantidades; nunca guarda dados pessoais,
+// observacoes, IDs ou conteudo dos materiais.
+const metricasCriacaoSolicitacao = {
+  total: 0,
+  falhas: 0,
+  porTipo: new Map(),
+  ultimaExecucao: null,
+};
+
+const arredondarMetricasMs = (valor) => Number(Math.max(0, Number(valor) || 0).toFixed(1));
+
+function acumularEtapaCriacao(destino, etapa, duracaoMs) {
+  const duracao = arredondarMetricasMs(duracaoMs);
+  const atual = destino[etapa] || { chamadas: 0, tempoTotalMs: 0, tempoMaximoMs: 0, ultimaDuracaoMs: 0 };
+  atual.chamadas += 1;
+  atual.tempoTotalMs += duracao;
+  atual.tempoMaximoMs = Math.max(atual.tempoMaximoMs, duracao);
+  atual.ultimaDuracaoMs = duracao;
+  destino[etapa] = atual;
+}
+
+function registrarMetricasCriacaoSolicitacao(execucao) {
+  metricasCriacaoSolicitacao.total += 1;
+  if (!execucao.sucesso) metricasCriacaoSolicitacao.falhas += 1;
+
+  const tipo = execucao.tipo || 'Desconhecido';
+  const agregado = metricasCriacaoSolicitacao.porTipo.get(tipo) || {
+    chamadas: 0, falhas: 0, etapas: {},
+  };
+  agregado.chamadas += 1;
+  if (!execucao.sucesso) agregado.falhas += 1;
+
+  for (const [etapa, duracao] of Object.entries(execucao.etapasMs)) {
+    acumularEtapaCriacao(agregado.etapas, etapa, duracao);
+  }
+  metricasCriacaoSolicitacao.porTipo.set(tipo, agregado);
+
+  metricasCriacaoSolicitacao.ultimaExecucao = {
+    tipo,
+    sucesso: Boolean(execucao.sucesso),
+    dataHora: new Date().toISOString(),
+    duracaoTotalMs: arredondarMetricasMs(execucao.duracaoTotalMs),
+    etapasMs: Object.fromEntries(
+      Object.entries(execucao.etapasMs).map(([etapa, duracao]) => [etapa, arredondarMetricasMs(duracao)])
+    ),
+    tentativasPS: execucao.tentativasPS,
+    quantidadeItens: execucao.quantidadeItens,
+    quantidadeAnexos: execucao.quantidadeAnexos,
+    possuiNotaFiscal: execucao.possuiNotaFiscal,
+    erro: execucao.erro || null,
+  };
+}
+
+function obterMetricasDesempenhoCriacaoSolicitacao() {
+  const porTipo = {};
+  for (const [tipo, agregado] of metricasCriacaoSolicitacao.porTipo.entries()) {
+    const etapas = {};
+    for (const [nome, etapa] of Object.entries(agregado.etapas)) {
+      etapas[nome] = {
+        chamadas: etapa.chamadas,
+        tempoMedioMs: arredondarMetricasMs(etapa.chamadas ? etapa.tempoTotalMs / etapa.chamadas : 0),
+        tempoMaximoMs: arredondarMetricasMs(etapa.tempoMaximoMs),
+        ultimaDuracaoMs: arredondarMetricasMs(etapa.ultimaDuracaoMs),
+      };
+    }
+    porTipo[tipo] = { chamadas: agregado.chamadas, falhas: agregado.falhas, etapas };
+  }
+
+  return {
+    total: metricasCriacaoSolicitacao.total,
+    falhas: metricasCriacaoSolicitacao.falhas,
+    porTipo,
+    ultimaExecucao: metricasCriacaoSolicitacao.ultimaExecucao,
+  };
+}
 
 const LIMITE_CARACTERES = 2000;
 
@@ -351,73 +432,136 @@ const gerarPS = () => {
   return `PS-${dataAtual}-${numeroAleatorio}`;
 };
 
-const salvarNoBanco = async (dadosPrincipais, itensArray, anexosArray = [], numeroDaNota = null) =>
-  db.emFila(async () => {
-  if (!dadosPrincipais.filial_origem_id || dadosPrincipais.filial_origem_id === 'TODOS') {
-    throw new Error('Ação bloqueada: Por favor, selecione uma filial física no topo da página.');
-  }
+const salvarNoBanco = async (dadosPrincipais, itensArray, anexosArray = [], numeroDaNota = null) => {
+  const inicioChamada = performance.now();
+  const execucao = {
+    tipo: String((dadosPrincipais && dadosPrincipais.tipo) || 'Desconhecido'),
+    sucesso: false,
+    etapasMs: {
+      esperaFila: 0,
+      validacaoEstoque: 0,
+      criarSolicitacao: 0,
+      criarItens: 0,
+      criarAnexos: 0,
+      criarNotaFiscal: 0,
+      tempoExecucaoCritica: 0,
+    },
+    tentativasPS: 0,
+    quantidadeItens: Array.isArray(itensArray) ? itensArray.length : 0,
+    quantidadeAnexos: Array.isArray(anexosArray) ? anexosArray.length : 0,
+    possuiNotaFiscal: Boolean(numeroDaNota),
+    duracaoTotalMs: 0,
+    erro: null,
+  };
 
-  // Para tipos com saída física, validação e gravação ficam na mesma fila
-  // usada pelas aprovações, evitando reservas simultâneas do mesmo saldo.
-  await validarNovaSolicitacao(dadosPrincipais, itensArray || []);
+  return db.emFila(async () => {
+    const inicioExecucao = performance.now();
+    execucao.etapasMs.esperaFila = inicioExecucao - inicioChamada;
+    let erroExecucao = null;
 
-  let solicitacaoCriada = null;
-  let psGerado = null;
-
-  for (let tentativa = 0; tentativa < 5 && !solicitacaoCriada; tentativa++) {
-    psGerado = gerarPS();
     try {
-      solicitacaoCriada = await db.criar('solicitacoes', {
-        ps: psGerado,
-        pl: dadosPrincipais.pl || '',
-        nome_solicitante: dadosPrincipais.nome_solicitante || '',
-        tipo: dadosPrincipais.tipo,
-        filial_origem_id: dadosPrincipais.filial_origem_id,
-        documento_compras: dadosPrincipais.documento_compras || '',
-        destino: dadosPrincipais.destino || '',
-        wbs_origem: dadosPrincipais.wbs_origem || '',
-        wbs_destino: dadosPrincipais.wbs_destino || '',
-        data_necessidade: db.paraData(dadosPrincipais.data_necessidade),
-        observacoes: dadosPrincipais.observacoes || '',
-        observacoes_logistica: '', 
-        entrega_urgente: dadosPrincipais.entrega_urgente || false,
-        status: dadosPrincipais.status || 'Pendente',
-      });
+      if (!dadosPrincipais.filial_origem_id || dadosPrincipais.filial_origem_id === 'TODOS') {
+        throw new Error('Ação bloqueada: Por favor, selecione uma filial física no topo da página.');
+      }
+
+      // Mantem a validacao dentro da mesma fila critica para evitar duas
+      // criacoes simultaneas consumirem o mesmo saldo disponivel.
+      let inicioEtapa = performance.now();
+      try {
+        await validarNovaSolicitacao(dadosPrincipais, itensArray || []);
+      } finally {
+        execucao.etapasMs.validacaoEstoque = performance.now() - inicioEtapa;
+      }
+
+      let solicitacaoCriada = null;
+      let psGerado = null;
+      inicioEtapa = performance.now();
+      try {
+        for (let tentativa = 0; tentativa < 5 && !solicitacaoCriada; tentativa++) {
+          execucao.tentativasPS = tentativa + 1;
+          psGerado = gerarPS();
+          try {
+            solicitacaoCriada = await db.criar('solicitacoes', {
+              ps: psGerado,
+              pl: dadosPrincipais.pl || '',
+              nome_solicitante: dadosPrincipais.nome_solicitante || '',
+              tipo: dadosPrincipais.tipo,
+              filial_origem_id: dadosPrincipais.filial_origem_id,
+              documento_compras: dadosPrincipais.documento_compras || '',
+              destino: dadosPrincipais.destino || '',
+              wbs_origem: dadosPrincipais.wbs_origem || '',
+              wbs_destino: dadosPrincipais.wbs_destino || '',
+              data_necessidade: db.paraData(dadosPrincipais.data_necessidade),
+              observacoes: dadosPrincipais.observacoes || '',
+              observacoes_logistica: '',
+              entrega_urgente: dadosPrincipais.entrega_urgente || false,
+              status: dadosPrincipais.status || 'Pendente',
+            });
+          } catch (erro) {
+            const ehPsRepetido = erro && erro.status === 400 && tentativa < 4;
+            if (!ehPsRepetido) throw erro;
+          }
+        }
+      } finally {
+        execucao.etapasMs.criarSolicitacao = performance.now() - inicioEtapa;
+      }
+
+      if (!solicitacaoCriada) throw new Error('Não foi possível gerar um número de PS único.');
+
+      const idGerado = solicitacaoCriada.id;
+
+      if (itensArray && itensArray.length > 0) {
+        inicioEtapa = performance.now();
+        try {
+          await db.criarVarios(
+            'solicitacoes_itens',
+            itensArray.map((item) => ({ ...item, solicitacao_id: idGerado }))
+          );
+        } finally {
+          execucao.etapasMs.criarItens = performance.now() - inicioEtapa;
+        }
+      }
+
+      if (anexosArray && anexosArray.length > 0) {
+        inicioEtapa = performance.now();
+        try {
+          await db.criarVarios(
+            'anexos',
+            anexosArray.map((anexo) => ({
+              solicitacao_id: idGerado,
+              nome_arquivo: anexo.nome_arquivo,
+              url_arquivo: anexo.url_arquivo,
+              origem: anexo.origem || 'cliente',
+            }))
+          );
+        } finally {
+          execucao.etapasMs.criarAnexos = performance.now() - inicioEtapa;
+        }
+      }
+
+      if (numeroDaNota) {
+        inicioEtapa = performance.now();
+        try {
+          await db.criar('notas_fiscais', { solicitacao_id: idGerado, numero_nf: normalizar(numeroDaNota) });
+        } finally {
+          execucao.etapasMs.criarNotaFiscal = performance.now() - inicioEtapa;
+        }
+      }
+
+      execucao.sucesso = true;
+      return { id: idGerado, ps: psGerado };
     } catch (erro) {
-      const ehPsRepetido = erro && erro.status === 400 && tentativa < 4;
-      if (!ehPsRepetido) throw erro;
+      erroExecucao = erro;
+      execucao.erro = String((erro && (erro.code || erro.statusCode || erro.name)) || 'Erro');
+      throw erro;
+    } finally {
+      execucao.etapasMs.tempoExecucaoCritica = performance.now() - inicioExecucao;
+      execucao.duracaoTotalMs = performance.now() - inicioChamada;
+      if (erroExecucao && !execucao.erro) execucao.erro = 'Erro';
+      registrarMetricasCriacaoSolicitacao(execucao);
     }
-  }
-
-  if (!solicitacaoCriada) throw new Error('Não foi possível gerar um número de PS único.');
-
-  const idGerado = solicitacaoCriada.id;
-
-  if (itensArray && itensArray.length > 0) {
-    await db.criarVarios(
-      'solicitacoes_itens',
-      itensArray.map((item) => ({ ...item, solicitacao_id: idGerado }))
-    );
-  }
-
-  if (anexosArray && anexosArray.length > 0) {
-    await db.criarVarios(
-      'anexos',
-      anexosArray.map((anexo) => ({
-        solicitacao_id: idGerado,
-        nome_arquivo: anexo.nome_arquivo,
-        url_arquivo: anexo.url_arquivo,
-        origem: anexo.origem || 'cliente',
-      }))
-    );
-  }
-
-  if (numeroDaNota) {
-    await db.criar('notas_fiscais', { solicitacao_id: idGerado, numero_nf: normalizar(numeroDaNota) });
-  }
-
-  return { id: idGerado, ps: psGerado };
-});
+  });
+};
 
 const listarSolicitacoes = async (page = 1, limit = 10, busca = '', tipo = '', filial = '', status = '', resumido = false) => {
   const condicoes = [];
@@ -1810,5 +1954,6 @@ module.exports = {
   listarSolicitacoes, obterSolicitacaoDetalhada, criarMaterial, criarTransferencia, criarEntrada, atualizarLocalizacao,
   criarCrossdocking, criarNotaFiscal, criarReintegracao, cancelarPL, atualizarStatus, atualizarObservacoesLogistica, deletarAnexo, reverterItemParaEstoque,
   buscarHistoricoItem, salvarAnexosExtras, atualizarItensDaSolicitacao, listarDemandasPorEstoque,
-  criarRobotica, criarGeneralStock
+  criarRobotica, criarGeneralStock,
+  obterMetricasDesempenhoCriacaoSolicitacao
 };
