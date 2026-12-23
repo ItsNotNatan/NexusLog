@@ -59,21 +59,38 @@ export default function TabelaDemandas({ dados = [], contagensPorId = null }) {
     setCarregandoHistorico(true);
 
     try {
-      const psBusca = linha.id;
-      const resultado = await apiFetch(`/solicitacoes/listar?busca=${psBusca}`);
+      // O Dashboard passa o ID real do registro. Assim usamos o endpoint
+      // de detalhes de uma unica solicitacao, sem pesquisar novamente a lista.
+      if (linha.solicitacaoId) {
+        const resultado = await apiFetch(
+          `/solicitacoes/${encodeURIComponent(linha.solicitacaoId)}/detalhes`
+        );
+        const solicitacao = resultado?.sucesso ? resultado.dados : null;
 
-      if (resultado.sucesso && resultado.dados && resultado.dados.length > 0) {
-        const solicitacaoExata = resultado.dados.find(d => d.ps === psBusca);
-        if (solicitacaoExata && solicitacaoExata.itens) {
+        if (solicitacao && Array.isArray(solicitacao.itens)) {
+          setHistoricoItem(solicitacao.itens);
+          setTipoSolicitacao(solicitacao.tipo || '');
+        } else {
+          setHistoricoItem([]);
+          setTipoSolicitacao('');
+        }
+      } else {
+        // Compatibilidade com outros usos da tabela que ainda nao enviam o ID real.
+        const psBusca = linha.id;
+        const resultado = await apiFetch(
+          `/solicitacoes/listar?busca=${encodeURIComponent(psBusca)}`
+        );
+        const solicitacaoExata = resultado?.sucesso && Array.isArray(resultado.dados)
+          ? resultado.dados.find(d => d.ps === psBusca)
+          : null;
+
+        if (solicitacaoExata && Array.isArray(solicitacaoExata.itens)) {
           setHistoricoItem(solicitacaoExata.itens);
           setTipoSolicitacao(solicitacaoExata.tipo || '');
         } else {
           setHistoricoItem([]);
           setTipoSolicitacao('');
         }
-      } else {
-        setHistoricoItem([]);
-        setTipoSolicitacao('');
       }
     } catch (error) {
       console.error("Erro ao buscar os itens da solicitação:", error.message);
