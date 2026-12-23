@@ -23,6 +23,8 @@ const { Server } = require('socket.io');
 const db = require('./src/db');
 const estoqueService = require('./src/services/estoqueService');
 const solicitacoesService = require('./src/services/solicitacoesService');
+const recursosService = require('./src/monitoramento/metricasRecursos');
+const backupExcelService = require('./src/services/backupExcelService');
 
 const PORT_API = process.env.PORT_API || 3002;
 const PORT_FRONT = process.env.PORT_FRONT || 8083;
@@ -259,6 +261,10 @@ app.get('/api/monitor/metrics', async (req, res) => {
     return res.status(403).json({ sucesso: false, erro: 'Endpoint disponivel somente localmente.' });
   }
 
+  // Coleta CPU/memoria/Event Loop somente quando o painel pede metricas.
+  // A amostra compara este clique com o clique manual anterior.
+  const recursosSistema = recursosService.capturarMetricasRecursos();
+
   const inicioEndpoint = performance.now();
   let bancoMs = null;
   let bancoOnline = false;
@@ -292,6 +298,10 @@ app.get('/api/monitor/metrics', async (req, res) => {
     bancoConsultas: db.obterMetricasConsultas(),
     // Separa busca no banco, calculo de reservas e custo da resposta HTTP.
     estoqueDesempenho: estoqueService.obterMetricasDesempenhoEstoque(),
+    // Diagnostico manual de CPU, memoria e Event Loop do servidor/VM.
+    recursosSistema,
+    // Etapas da geracao do backup Excel; sem alterar a rotina automatica.
+    backupExcelDesempenho: backupExcelService.obterMetricasDesempenhoBackupExcel(),
     // Diagnostico por etapa das criacoes de solicitacoes (inclui espera na fila).
     solicitacoesCriacaoDesempenho: solicitacoesService.obterMetricasDesempenhoCriacaoSolicitacao(),
     uptimeSegundos: Math.floor(process.uptime()),
@@ -314,7 +324,7 @@ httpServer.listen(PORT_API, '0.0.0.0', () =>
 // =================================================================
 // 💾 SISTEMA DE BACKUP AUTOMÁTICO EM EXCEL
 // =================================================================
-const { gerarBackupExcel } = require('./src/services/backupExcelService');
+const { gerarBackupExcel } = backupExcelService;
 
 const HORAS_INTERVALO = 12;
 const TEMPO_EM_MILISSEGUNDOS = HORAS_INTERVALO * 60 * 60 * 1000;
