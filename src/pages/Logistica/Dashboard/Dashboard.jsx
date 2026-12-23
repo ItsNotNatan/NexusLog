@@ -130,6 +130,8 @@ export default function Dashboard() {
 
             return {
               id: `${prefixo}:${idLimpo || item.ps}`,
+              // ID real do registro no PocketBase, usado para buscar detalhes sem refazer a listagem.
+              solicitacaoId: item.id,
               tipo: item.tipo,
               solicitante: item.solicitante,
               wbs: item.wbs,
