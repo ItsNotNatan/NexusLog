@@ -216,6 +216,11 @@ class WorkerPool {
     slot.busy = false;
     slot.currentTask = null;
 
+    // Um Worker persistente so deve encerrar por falha, timeout ou fechamento
+    // deliberado do pool. O fechamento deliberado ja marca this.closed antes
+    // de chamar terminate(); portanto, qualquer outro exit conta como reinicio.
+    if (!this.closed) this.metrics.reiniciosWorker += 1;
+
     if (tarefa) {
       this._limparTimer(tarefa);
       this._registrarDuracaoExecucao(tarefa);
