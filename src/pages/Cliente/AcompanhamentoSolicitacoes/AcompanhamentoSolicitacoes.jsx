@@ -460,13 +460,16 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
     socket.on('solicitacoes_atualizadas', (payload) => {
       if (payload && payload.filialOrigem && payload.filialOrigem !== estoqueAtual && estoqueAtual !== 'TODOS') return;
 
-      if (timerAtualizacaoSolicitacoes) clearTimeout(timerAtualizacaoSolicitacoes);
+      // Janela fixa: eventos que chegam enquanto o timer esta ativo sao
+      // agrupados, sem reiniciar a contagem e sem adiar a atualizacao
+      // indefinidamente durante operacoes com muitas gravacoes.
+      if (timerAtualizacaoSolicitacoes) return;
       timerAtualizacaoSolicitacoes = setTimeout(() => {
         timerAtualizacaoSolicitacoes = null;
         atualizarSolicitacoes().catch((error) => {
           if (efeitoAtivo) console.warn("Falha na atualização silenciosa via socket.", error);
         });
-      }, 300);
+      }, 1200);
     });
 
     return () => {
