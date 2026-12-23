@@ -51,11 +51,10 @@ const geracoesCacheColecao = new Map();
 const metricasCacheLeituras = { acertos: 0, expirados: 0 };
 const LIMITE_ENTRADAS_CACHE = 500;
 
-// Limita globalmente o numero de leituras paginadas de solicitacoes e colecoes
-// relacionadas em andamento. Cada tela pode disparar varias paginas e cada
-// pagina consulta ate quatro colecoes relacionadas; sem um limite global,
-// varios usuarios podem multiplicar essa concorrencia e pressionar o PocketBase.
-// Padrao 12; pode ser ajustado sem alterar codigo via DB_RELATED_READ_CONCURRENCY.
+// Limita globalmente leituras relacionadas e paginas de listagens grandes.
+// O mesmo semaforo tambem sera usado pela paginacao de estoque, evitando que
+// paginas de varias telas fiquem fora do limite quando usuarios concorrem.
+// Padrao 12; pode ser ajustado via DB_RELATED_READ_CONCURRENCY.
 const LIMITE_CONSULTAS_RELACIONADAS = (() => {
   const valor = Number(process.env.DB_RELATED_READ_CONCURRENCY ?? 12);
   return Number.isFinite(valor) && valor >= 1
@@ -510,10 +509,15 @@ async function listarPaginadoConcorrente(colecao, opcoes = {}, porPagina = 1000,
     // (COUNT) do PocketBase. As paginas continuam buscando todos os registros
     // com os mesmos filtros e ordenacao; apenas os metadados de total das
     // paginas seguintes deixam de ser calculados e retornam -1.
-    const primeiraPagina = await collection.getList(1, limitePagina, {
-      ...opcoes,
-      skipTotal: false,
-    });
+    // A primeira pagina tambem usa o semaforo global compartilhado com as
+    // leituras relacionadas. Assim, varias listagens simultaneas nao somam
+    // concorrencias independentes acima do limite configurado.
+    const primeiraPagina = await executarLeituraRelacionadaLimitada(() =>
+      collection.getList(1, limitePagina, {
+        ...opcoes,
+        skipTotal: false,
+      })
+    );
     const totalPaginas = Math.max(1, Number(primeiraPagina.totalPages) || 1);
     const registros = [...(primeiraPagina.items || [])];
     const opcoesPaginasRestantes = { ...opcoes, skipTotal: true };
@@ -523,7 +527,9 @@ async function listarPaginadoConcorrente(colecao, opcoes = {}, porPagina = 1000,
       const ultima = Math.min(totalPaginas, primeira + limiteConcorrencia - 1);
 
       for (let numero = primeira; numero <= ultima; numero += 1) {
-        paginas.push(collection.getList(numero, limitePagina, opcoesPaginasRestantes));
+        paginas.push(executarLeituraRelacionadaLimitada(() =>
+          collection.getList(numero, limitePagina, opcoesPaginasRestantes)
+        ));
       }
 
       const resultados = await Promise.all(paginas);
