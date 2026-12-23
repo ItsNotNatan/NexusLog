@@ -7,6 +7,35 @@ const ExcelJS = require('exceljs');
 const path = require('path');
 const fs = require('fs');
 const db = require('../db');
+const { performance } = require('node:perf_hooks');
+
+// Metricas acumuladas em memoria; leitura somente pelo endpoint manual local.
+const metricasBackupExcel = {
+  totalExecucoes: 0,
+  sucessos: 0,
+  falhas: 0,
+  emAndamento: 0,
+  ultimaExecucao: null,
+  totaisFasesMs: { consultaFiliais: 0, consultaEstoque: 0, agrupamento: 0, montagemExcel: 0, gravacaoXlsx: 0 },
+  contagensFases: { consultaFiliais: 0, consultaEstoque: 0, agrupamento: 0, montagemExcel: 0, gravacaoXlsx: 0 },
+};
+
+function obterMetricasDesempenhoBackupExcel() {
+  const mediasMs = {};
+  for (const [fase, total] of Object.entries(metricasBackupExcel.totaisFasesMs)) {
+    const quantidade = metricasBackupExcel.contagensFases[fase] || 0;
+    mediasMs[fase] = quantidade ? Number((total / quantidade).toFixed(1)) : null;
+  }
+  return {
+    totalExecucoes: metricasBackupExcel.totalExecucoes,
+    sucessos: metricasBackupExcel.sucessos,
+    falhas: metricasBackupExcel.falhas,
+    emAndamento: metricasBackupExcel.emAndamento,
+    ultimaExecucao: metricasBackupExcel.ultimaExecucao,
+    mediasFasesMs: mediasMs,
+  };
+}
+
 
 // O arquivo Excel usa somente estes campos. Projetar a consulta evita trazer
 // colunas que nao participam do backup, sem alterar nenhuma coluna exportada.
@@ -75,6 +104,15 @@ function agruparEstoquePorFilial(estoque) {
 }
 
 async function gerarBackupExcel() {
+  const inicioTotal = performance.now();
+  const fasesMs = {};
+  let sucesso = false;
+  let erroMensagem = null;
+  let registrosEstoque = 0;
+  let totalFiliais = 0;
+  let nomeArquivoGerado = null;
+  metricasBackupExcel.emAndamento += 1;
+
   try {
     console.log('\n📊 [BACKUP EXCEL] Iniciando a geração do backup distribuído por filiais...');
 
@@ -84,9 +122,19 @@ async function gerarBackupExcel() {
 
     // As filiais continuam sendo consultadas normalmente; o estoque agora
     // vem paginado e somente com os campos efetivamente exportados.
+    let inicioFase = performance.now();
     const filiais = await db.listar('filiais');
+    fasesMs.consultaFiliais = performance.now() - inicioFase;
+    totalFiliais = Array.isArray(filiais) ? filiais.length : 0;
+
+    inicioFase = performance.now();
     const estoque = await carregarEstoqueParaBackup();
+    fasesMs.consultaEstoque = performance.now() - inicioFase;
+    registrosEstoque = Array.isArray(estoque) ? estoque.length : 0;
+
+    inicioFase = performance.now();
     const { porFilial, semFilial } = agruparEstoquePorFilial(estoque);
+    fasesMs.agrupamento = performance.now() - inicioFase;
 
     const configurarCabecalho = (sheet) => {
       sheet.columns = [
@@ -146,6 +194,7 @@ async function gerarBackupExcel() {
       });
     };
 
+    const inicioMontagemExcel = performance.now();
     if (!filiais || filiais.length === 0) {
       console.log('⚠️ [BACKUP EXCEL] Nenhuma filial encontrada. A gerar aba única "Estoque Geral".');
       const sheetGeral = workbook.addWorksheet('Estoque Geral');
@@ -177,12 +226,42 @@ async function gerarBackupExcel() {
     const dataFormatada = dataAtual.toISOString().replace(/T/, '_').replace(/:/g, '-').slice(0, 16);
     const nomeArquivo = `Backup_NexusLog_${dataFormatada}.xlsx`;
     const caminhoCompleto = path.join(pastaDestino, nomeArquivo);
+    nomeArquivoGerado = nomeArquivo;
+    fasesMs.montagemExcel = performance.now() - inicioMontagemExcel;
 
+    const inicioGravacao = performance.now();
     await workbook.xlsx.writeFile(caminhoCompleto);
+    fasesMs.gravacaoXlsx = performance.now() - inicioGravacao;
+    sucesso = true;
     console.log(`✅ [BACKUP EXCEL] Concluído! Guardado em: ${caminhoCompleto}\n`);
   } catch (error) {
-    console.error('❌ [BACKUP EXCEL] Erro ao gerar o Excel:', error.message);
+    erroMensagem = error && error.message ? error.message : String(error);
+    console.error('❌ [BACKUP EXCEL] Erro ao gerar o Excel:', erroMensagem);
+  } finally {
+    const totalMs = performance.now() - inicioTotal;
+    metricasBackupExcel.emAndamento = Math.max(0, metricasBackupExcel.emAndamento - 1);
+    metricasBackupExcel.totalExecucoes += 1;
+    if (sucesso) metricasBackupExcel.sucessos += 1;
+    else metricasBackupExcel.falhas += 1;
+
+    for (const [fase, duracao] of Object.entries(fasesMs)) {
+      if (Number.isFinite(duracao)) {
+        metricasBackupExcel.totaisFasesMs[fase] += duracao;
+        metricasBackupExcel.contagensFases[fase] += 1;
+      }
+    }
+
+    metricasBackupExcel.ultimaExecucao = {
+      concluidaEm: new Date().toISOString(),
+      sucesso,
+      totalMs: Number(totalMs.toFixed(1)),
+      fasesMs: Object.fromEntries(Object.entries(fasesMs).map(([fase, valor]) => [fase, Number(valor.toFixed(1))])),
+      registrosEstoque,
+      totalFiliais,
+      nomeArquivo: nomeArquivoGerado,
+      erro: erroMensagem,
+    };
   }
 }
 
-module.exports = { gerarBackupExcel };
+module.exports = { gerarBackupExcel, obterMetricasDesempenhoBackupExcel };
