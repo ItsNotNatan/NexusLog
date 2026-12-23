@@ -97,36 +97,62 @@ export default function VisaoGeralEstoque({ perfil }) {
   };
 
   useEffect(() => {
-    const buscarEstoque = async () => {
+    let efeitoAtivo = true;
+    let timerAtualizacao = null;
+    let buscaEmAndamento = false;
+    let atualizacaoPendente = false;
+
+    const buscarEstoque = async (silencioso = false) => {
+      // Evita que uma segunda listagem pesada comece enquanto a anterior
+      // ainda esta sendo processada. Guarda apenas uma atualizacao pendente.
+      if (buscaEmAndamento) {
+        atualizacaoPendente = true;
+        return;
+      }
+
+      buscaEmAndamento = true;
       try {
-        setCarregando(true);
+        if (!silencioso && efeitoAtivo) setCarregando(true);
         const urlEstoque = estoqueAtual === 'TODOS' ? '/estoque/listar' : `/estoque/listar?filial=${estoqueAtual}`;
         const resposta = await apiFetch(urlEstoque);
-        if (resposta.sucesso) setEstoque(resposta.dados || []);
+        if (efeitoAtivo && resposta?.sucesso) setEstoque(resposta.dados || []);
       } catch (error) {
-        showAlert("Erro", "Não foi possível carregar os dados.", "error");
+        if (efeitoAtivo) showAlert("Erro", "Não foi possível carregar os dados.", "error");
       } finally {
-        setCarregando(false);
+        buscaEmAndamento = false;
+        if (!silencioso && efeitoAtivo) setCarregando(false);
+
+        if (efeitoAtivo && atualizacaoPendente) {
+          atualizacaoPendente = false;
+          if (!timerAtualizacao) {
+            timerAtualizacao = setTimeout(() => {
+              timerAtualizacao = null;
+              buscarEstoque(true);
+            }, 100);
+          }
+        }
       }
     };
-    
+
     buscarEstoque();
 
     const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:3001';
     const SOCKET_URL = API_URL.replace(/\/api\/?$/, ''); 
     const socket = io(SOCKET_URL, { transports: ['websocket', 'polling'] });
-    let timerAtualizacao = null;
 
     socket.on('estoque_atualizado', () => {
       console.log('⚡ Saldo de estoque alterado! Atualizando números...');
-      if (timerAtualizacao) clearTimeout(timerAtualizacao);
+      // Janela fixa de 1,2 s: coalesce eventos do mesmo lote sem reiniciar
+      // o timer a cada notificacao recebida.
+      if (timerAtualizacao) return;
       timerAtualizacao = setTimeout(() => {
         timerAtualizacao = null;
-        buscarEstoque();
-      }, 250);
+        buscarEstoque(true);
+      }, 1200);
     });
 
     return () => {
+      efeitoAtivo = false;
       if (timerAtualizacao) clearTimeout(timerAtualizacao);
       socket.disconnect();
     };
