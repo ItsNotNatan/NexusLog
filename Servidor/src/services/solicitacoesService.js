@@ -590,7 +590,7 @@ const salvarNoBanco = async (dadosPrincipais, itensArray, anexosArray = [], nume
   });
 };
 
-const listarSolicitacoes = async (page = 1, limit = 10, busca = '', tipo = '', filial = '', status = '', resumido = false) => {
+const listarSolicitacoes = async (page = 1, limit = 10, busca = '', tipo = '', filial = '', status = '', resumido = false, cabecalho = false) => {
   const condicoes = [];
   const parametros = {};
 
@@ -623,41 +623,55 @@ const listarSolicitacoes = async (page = 1, limit = 10, busca = '', tipo = '', f
   const solicitacoes = resultado.items;
   const ids = solicitacoes.map((s) => s.id);
 
-  const opcoesItens = resumido 
-    ? { fields: 'id,solicitacao_id,quantidade_solicitada,wbs_element,wbsOrigem,wbs_origem,wbs,desenho_sap_manual,fornecedor,nf_entrada' } 
-    : {};
-  const opcoesAnexos = resumido 
-    ? { fields: 'id,solicitacao_id' } 
+  // O Dashboard usa apenas os campos principais da solicitação para montar
+  // as linhas. Nesse modo, só buscamos itens quando algum WBS precisa do
+  // fallback legado; anexos e NFs ficam para o endpoint de detalhes.
+  const idsItensParaConsulta = cabecalho
+    ? solicitacoes
+        .filter((solicitacao) => {
+          const transferencia = solicitacao.tipo === 'Transferencia WBS' || solicitacao.tipo === 'Transfer. WBS';
+          const destinoAusente = !String(solicitacao.wbs_destino || '').trim();
+          const origemAusente = transferencia && !String(solicitacao.wbs_origem || '').trim();
+          return destinoAusente || origemAusente;
+        })
+        .map((solicitacao) => solicitacao.id)
+    : ids;
+
+  const opcoesItens = cabecalho
+    ? { fields: 'id,solicitacao_id,wbs_element,wbsOrigem,wbs_origem,wbs,nf_entrada' }
+    : resumido
+      ? { fields: 'id,solicitacao_id,quantidade_solicitada,wbs_element,wbsOrigem,wbs_origem,wbs,desenho_sap_manual,fornecedor,nf_entrada' }
+      : {};
+  const opcoesAnexos = resumido
+    ? { fields: 'id,solicitacao_id' }
     : {};
 
-  // Itens e anexos fazem parte da resposta da listagem e continuam sendo
-  // carregados para todas as solicitações da página, em lote por IDs.
-  // PL e NF são dependências condicionais: só consultamos as solicitações
-  // que realmente podem precisar desses dados para montar o DTO.
+  // PL continua tendo fallback quando o campo principal está vazio.
   const idsSemPL = solicitacoes
-    .filter((solicitacao) => !solicitacao.pl)
+    .filter((solicitacao) => {
+      if (solicitacao.pl) return false;
+      if (cabecalho && ['Pendente', 'Cancelado', 'Recusado'].includes(solicitacao.status)) return false;
+      return true;
+    })
     .map((solicitacao) => solicitacao.id);
 
-  // Neste serviço, o registro da coleção notas_fiscais é criado pelo fluxo
-  // de Crossdocking. Para os demais tipos, nfCrossdocking continua vindo do
-  // campo nf_entrada do primeiro item, exatamente como no fallback anterior.
   const idsCrossdockings = solicitacoes
     .filter((solicitacao) => solicitacao.tipo === 'Crossdocking')
     .map((solicitacao) => solicitacao.id);
 
   const [itens, anexos, packingLists, notasFiscais] = await Promise.all([
-    db.listarPorIds('solicitacoes_itens', 'solicitacao_id', ids, opcoesItens),
-    db.listarPorIds('anexos', 'solicitacao_id', ids, opcoesAnexos),
-    // Se todas as solicitações já possuem PL no registro principal, não há
-    // motivo para consultar packing_lists. Se houver ausência, busca somente
-    // os IDs que precisam do fallback.
+    idsItensParaConsulta.length > 0
+      ? db.listarPorIds('solicitacoes_itens', 'solicitacao_id', idsItensParaConsulta, opcoesItens)
+      : Promise.resolve([]),
+    cabecalho
+      ? Promise.resolve([])
+      : db.listarPorIds('anexos', 'solicitacao_id', ids, opcoesAnexos),
     idsSemPL.length > 0
       ? db.listarPorIds('packing_lists', 'solicitacao_id', idsSemPL, {
           fields: 'id,solicitacao_id,numero_pl',
         })
       : Promise.resolve([]),
-    // A busca de NF fica restrita aos Crossdockings da página.
-    idsCrossdockings.length > 0
+    !cabecalho && idsCrossdockings.length > 0
       ? db.listarPorIds('notas_fiscais', 'solicitacao_id', idsCrossdockings, {
           fields: 'id,solicitacao_id,numero_nf',
         })
@@ -741,10 +755,10 @@ const listarSolicitacoes = async (page = 1, limit = 10, busca = '', tipo = '', f
       observacoes_logistica: sol.observacoes_logistica, 
       entregaUrgente: sol.entrega_urgente,
 
-      anexos: resumido ? listaAnexos.map(a => ({ id: a.id })) : listaAnexos,
-      itens: listaItens,
-      totalItens: listaItens.length,
-      totalAnexos: listaAnexos.length,
+      anexos: cabecalho ? [] : (resumido ? listaAnexos.map(a => ({ id: a.id })) : listaAnexos),
+      itens: cabecalho ? [] : listaItens,
+      totalItens: cabecalho ? 0 : listaItens.length,
+      totalAnexos: cabecalho ? 0 : listaAnexos.length,
     };
   });
 
