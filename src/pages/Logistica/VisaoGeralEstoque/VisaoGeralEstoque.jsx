@@ -42,6 +42,14 @@ export default function VisaoGeralEstoque({ perfil }) {
   const [estoque, setEstoque] = useState([]);
   const [carregando, setCarregando] = useState(true);
   const [termoPesquisa, setTermoPesquisa] = useState('');
+  const [termoPesquisaAplicado, setTermoPesquisaAplicado] = useState('');
+
+  // Aguarda uma pausa curta na digitacao para evitar filtrar todos os materiais
+  // repetidamente a cada tecla. O campo continua respondendo imediatamente.
+  useEffect(() => {
+    const timer = setTimeout(() => setTermoPesquisaAplicado(termoPesquisa), 150);
+    return () => clearTimeout(timer);
+  }, [termoPesquisa]);
 
   // ✨ ESTADOS PARA OS FILTROS AVANÇADOS (Agora com 'referencia' incluída!)
   const [modalFiltroAberto, setModalFiltroAberto] = useState(false);
@@ -319,7 +327,7 @@ export default function VisaoGeralEstoque({ perfil }) {
     let totalItens = 0;
     let totalReservados = 0;
     let valorTotal = 0;
-    const termo = termoPesquisa.toLowerCase();
+    const termo = termoPesquisaAplicado.toLowerCase();
     const filtros = filtrosAvancados;
 
     for (const registro of estoqueIndexado) {
@@ -370,13 +378,13 @@ export default function VisaoGeralEstoque({ perfil }) {
       kpiDisponiveis: Math.max(0, totalItens - totalReservados),
       kpiValorTotal: valorTotal,
     };
-  }, [estoqueIndexado, estoqueAtual, filtrosAvancados, termoPesquisa]);
+  }, [estoqueIndexado, estoqueAtual, filtrosAvancados, termoPesquisaAplicado]);
 
   const formatarQtd = (num) => new Intl.NumberFormat('pt-BR').format(num);
 
   useEffect(() => {
     setPaginaAtual(1); 
-  }, [termoPesquisa, estoqueAtual, filtrosAvancados]);
+  }, [termoPesquisaAplicado, estoqueAtual, filtrosAvancados]);
 
   const totalPaginas = Math.max(1, Math.ceil(estoqueFiltrado.length / itensPorPagina));
   const indexPrimeiroItem = (paginaAtual - 1) * itensPorPagina;
