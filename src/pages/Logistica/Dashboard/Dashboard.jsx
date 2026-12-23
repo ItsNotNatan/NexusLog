@@ -297,7 +297,7 @@ export default function Dashboard() {
   })), [dadosTabela]);
 
   const {
-    dadosTabelaAoVivo,
+    contagensPorId,
     dentroTargetCount,
     foraTargetCount,
     totalAvaliados,
@@ -308,7 +308,9 @@ export default function Dashboard() {
     ultimosMeses,
     dadosGraficoLinha
   } = useMemo(() => {
-    const aoVivo = [];
+    // Mantem os dados-base da tabela estaveis. Somente o mapa de SLA muda
+    // a cada segundo, evitando recriar 1.000 objetos para exibir apenas 7 linhas.
+    const contagens = new Map();
     let dentroCount = 0;
     let foraCount = 0;
     let totalAv = 0;
@@ -336,11 +338,9 @@ export default function Dashboard() {
       const { item, datas } = registro;
       const contagemAoVivo = calcularTempoRestante(item, tempoAtual, datas);
 
-      aoVivo.push({
-        ...item,
-        contagem: contagemAoVivo.texto,
-        contagemStatus: contagemAoVivo.cor,
-        dentroTarget: contagemAoVivo.dentroTarget
+      contagens.set(String(item.id), {
+        texto: contagemAoVivo.texto,
+        cor: contagemAoVivo.cor,
       });
 
       if (item.status === 'Pendente') pendentes += 1;
@@ -391,7 +391,7 @@ export default function Dashboard() {
     });
 
     return {
-      dadosTabelaAoVivo: aoVivo,
+      contagensPorId: contagens,
       dentroTargetCount: dentroCount,
       foraTargetCount: foraCount,
       totalAvaliados: totalAv,
@@ -628,7 +628,7 @@ export default function Dashboard() {
             <span style={{ fontSize: '1.1rem', fontWeight: '500' }}>Sincronizando dados com o servidor...</span>
           </div>
         ) : (
-          <TabelaDemandas dados={dadosTabelaAoVivo} />
+          <TabelaDemandas dados={dadosTabela} contagensPorId={contagensPorId} />
         )}
       </div>
 
