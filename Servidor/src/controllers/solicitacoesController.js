@@ -13,9 +13,10 @@ const listar = async (req, res) => {
     const filial = req.query.filial || '';
     const status = req.query.status || '';
     const resumido = req.query.resumido === 'true';
+    const cabecalho = req.query.cabecalho === 'true';
 
-    const { dados, total } = await service.listarSolicitacoes(page, limit, busca, tipo, filial, status, resumido);
-
+    const { dados, total } = await service.listarSolicitacoes(page, limit, busca, tipo, filial, status, resumido, cabecalho);
+    
     res.status(200).json({ sucesso: true, dados, total });
   } catch (error) {
     console.error('[Erro ao listar solicitações]:', error);
@@ -27,7 +28,7 @@ const obterDetalhes = async (req, res) => {
   try {
     const { id } = req.params;
     const dados = await service.obterSolicitacaoDetalhada(id);
-
+    
     if (!dados) {
       return res.status(404).json({ sucesso: false, erro: 'Solicitação não encontrada.' });
     }
@@ -42,9 +43,9 @@ const obterDetalhes = async (req, res) => {
 const listarParaSAP = async (req, res) => {
   try {
     const db = require('../db');
-
+    
     const filtro = `(status = 'Concluído' || status = 'Em Separação') && (tipo = 'Material' || tipo = 'Crossdocking') && pl != '-' && pl != '—' && pl != ''`;
-
+    
     const resultado = await db.listar('solicitacoes', {
       filter: filtro,
       sort: '-updated_at',
@@ -53,20 +54,20 @@ const listarParaSAP = async (req, res) => {
 
     const ids = resultado.map(r => r.id);
     const itens = ids.length > 0 ? await db.listarPorIds('solicitacoes_itens', 'solicitacao_id', ids) : [];
-
+    
     const idsEstoque = [...new Set(itens.map(i => i.estoque_id).filter(Boolean))];
     const estoqueCru = idsEstoque.length > 0 ? await db.listarPorIds('estoque', 'id', idsEstoque) : [];
-
+    
     const mapaEstoque = {};
     for (const e of estoqueCru) mapaEstoque[e.id] = e;
 
     const mapaItens = {};
     for (const it of itens) {
       const fisico = mapaEstoque[it.estoque_id] || {};
-
+      
       it.fabricante_enriquecido = it.fabricante || it.fabricante_manual || fisico.fabricante || '-';
       it.valor_unitario_enriquecido = it.valor_unitario_manual || it.valor_unitario || it.poNetPrice || fisico.valor_unitario || 0;
-
+      
       (mapaItens[it.solicitacao_id] = mapaItens[it.solicitacao_id] || []).push(it);
     }
 
@@ -97,11 +98,8 @@ const criarResposta = (res, promessaID) => {
     })
     .catch(error => {
       console.log("\n❌ [FALHA CRÍTICA] Erro no momento de salvar no banco:");
-      console.error(error);
-      res.status(error.statusCode || 500).json({
-        sucesso: false,
-        erro: error.publicMessage || 'Falha ao processar solicitação.',
-      });
+      console.error(error); 
+      res.status(500).json({ sucesso: false, erro: 'Falha ao processar solicitação.' });
     });
 };
 
@@ -124,10 +122,7 @@ const atualizarStatus = async (req, res) => {
     res.status(200).json({ sucesso: true, mensagem: `Status updated para ${status}` });
   } catch (error) {
     console.error(`[Erro ao atualizar status da PS ${id}]:`, error);
-    res.status(error.statusCode || 500).json({
-      sucesso: false,
-      erro: error.publicMessage || 'Falha ao atualizar o status na base de dados.',
-    });
+    res.status(500).json({ sucesso: false, erro: 'Falha ao atualizar o status na base de dados.' });
   }
 };
 
