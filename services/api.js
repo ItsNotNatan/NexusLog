@@ -83,64 +83,116 @@ export async function enviarArquivos(arquivos) {
   return dados.dados || [];
 }
 
+// Compartilha apenas leituras GET/HEAD identicas que estejam em andamento.
+// Nao guarda respostas depois que a requisicao termina.
+const requisicoesLeituraEmAndamento = new Map();
+
+function clonarRespostaCompartilhada(dados) {
+  if (dados === null || typeof dados !== 'object') return dados;
+
+  if (typeof structuredClone === 'function') {
+    return structuredClone(dados);
+  }
+
+  // As respostas da API sao JSON; o fallback mantem compatibilidade com
+  // navegadores sem structuredClone.
+  return JSON.parse(JSON.stringify(dados));
+}
+
+function criarChaveLeitura(url, headers, options) {
+  const cabecalhos = Object.entries(headers)
+    .map(([nome, valor]) => [String(nome).toLowerCase(), String(valor)])
+    .sort((a, b) => a[0].localeCompare(b[0]));
+
+  // Opcoes que podem alterar a semantica do fetch tambem fazem parte da chave.
+  const opcoesFetch = ['cache', 'credentials', 'mode', 'redirect', 'referrerPolicy', 'integrity', 'keepalive']
+    .map((nome) => [nome, options[nome] == null ? null : options[nome]]);
+
+  return JSON.stringify([url, cabecalhos, opcoesFetch]);
+}
+
 /**
  * Funcao principal para fazer pedidos ao servidor (Backend).
+ * GET/HEAD identicos compartilham somente a requisicao em andamento.
  */
 export async function apiFetch(endpoint, options = {}) {
-  // 1. Recupera o token de seguranca guardado no navegador do utilizador
   const token = localStorage.getItem('@NexusLog:token');
-
-  // 2. Monta os cabecalhos (Headers) necessarios para a comunicacao em JSON
   const headers = {
     'Content-Type': 'application/json',
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
     ...options.headers,
   };
 
-  // 3. Garante que o caminho da rota (endpoint) tem sempre uma barra '/' no inicio
   const rotaFormatada = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
   const urlCompleta = `${urlDaApi()}${rotaFormatada}`;
+  const metodo = String(options.method || 'GET').toUpperCase();
 
-  try {
-    // 4. Executa o pedido ao servidor
-    const resposta = await fetch(urlCompleta, { ...options, headers });
+  // Requisicoes cancelaveis nao sao compartilhadas: o cancelamento de um
+  // componente nao pode interromper a leitura de outro componente.
+  const opcoesConhecidas = new Set([
+    'method', 'headers', 'signal', 'body',
+    'cache', 'credentials', 'mode', 'redirect', 'referrerPolicy', 'integrity', 'keepalive',
+  ]);
+  const possuiOpcaoDesconhecida = Object.keys(options).some((nome) => !opcoesConhecidas.has(nome));
+  const podeCompartilhar =
+    (metodo === 'GET' || metodo === 'HEAD') &&
+    options.body == null &&
+    !options.signal &&
+    options.cache !== 'no-store' &&
+    !possuiOpcaoDesconhecida;
 
-    // 5. Lemos primeiro como texto bruto: assim um erro em HTML nao vira
-    // "Unexpected end of JSON input" e a mensagem real aparece no console.
-    const textoBruto = await resposta.text();
+  const executar = async () => {
+    try {
+      const resposta = await fetch(urlCompleta, { ...options, headers });
+      const textoBruto = await resposta.text();
+      let dados = {};
 
-    let dados = {};
+      if (textoBruto) {
+        try {
+          dados = JSON.parse(textoBruto);
+        } catch {
+          console.error('❌ O Servidor nao devolveu JSON. Devolveu isto:', textoBruto);
+          throw new Error(
+            `O servidor devolveu uma resposta inesperada (Status ${resposta.status}). ` +
+            'Verifique se o NexusLog esta a correr na maquina servidora.'
+          );
+        }
+      }
 
-    // 6. Se o servidor enviou algum texto, tentamos transforma-lo em JSON
-    if (textoBruto) {
-      try {
-        dados = JSON.parse(textoBruto);
-      } catch {
-        console.error('❌ O Servidor nao devolveu JSON. Devolveu isto:', textoBruto);
+      if (!resposta.ok) {
+        throw new Error(dados.erro || dados.mensagem || `Erro reportado pelo servidor (Status ${resposta.status})`);
+      }
+
+      return dados;
+    } catch (error) {
+      if (error.name === 'TypeError' && error.message.toLowerCase().includes('fetch')) {
+        console.error(`❌ [ERRO DE REDE] Falha ao ligar a: ${urlCompleta}`);
         throw new Error(
-          `O servidor devolveu uma resposta inesperada (Status ${resposta.status}). ` +
-          'Verifique se o NexusLog esta a correr na maquina servidora.'
+          'Nao foi possivel falar com o servidor do NexusLog. ' +
+          'Confirme que a maquina servidora esta ligada e que voce esta na rede da empresa.'
         );
       }
-    }
 
-    // 7. Avalia se o Backend devolveu uma resposta de sucesso (200 a 299)
-    if (!resposta.ok) {
-      throw new Error(dados.erro || dados.mensagem || `Erro reportado pelo servidor (Status ${resposta.status})`);
+      throw error;
     }
+  };
 
-    // 8. Se tudo correu bem, devolvemos os dados em JSON para a pagina usar
-    return dados;
-  } catch (error) {
-    // 9. Se a rede falhar completamente (servidor desligado, fora da rede...)
-    if (error.name === 'TypeError' && error.message.toLowerCase().includes('fetch')) {
-      console.error(`❌ [ERRO DE REDE] Falha ao ligar a: ${urlCompleta}`);
-      throw new Error(
-        'Nao foi possivel falar com o servidor do NexusLog. ' +
-        'Confirme que a maquina servidora esta ligada e que voce esta na rede da empresa.'
-      );
+  if (!podeCompartilhar) return executar();
+
+  const chave = criarChaveLeitura(urlCompleta, headers, options);
+  const existente = requisicoesLeituraEmAndamento.get(chave);
+  if (existente) {
+    return clonarRespostaCompartilhada(await existente);
+  }
+
+  const requisicao = executar();
+  requisicoesLeituraEmAndamento.set(chave, requisicao);
+
+  try {
+    return await requisicao;
+  } finally {
+    if (requisicoesLeituraEmAndamento.get(chave) === requisicao) {
+      requisicoesLeituraEmAndamento.delete(chave);
     }
-
-    throw error;
   }
 }
