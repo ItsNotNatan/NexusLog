@@ -1,0 +1,192 @@
+// =================================================================
+// ARQUIVO: src/workers/backupExcelWorker.js
+// DESCRICAO: Agrupa os registros e gera o XLSX fora do Event Loop da API.
+// =================================================================
+'use strict';
+
+const { parentPort, workerData, threadId } = require('node:worker_threads');
+const ExcelJS = require('exceljs');
+const fs = require('node:fs');
+const path = require('node:path');
+const { performance, monitorEventLoopDelay } = require('node:perf_hooks');
+
+function agruparEstoquePorFilial(estoque) {
+  const inicio = performance.now();
+  const porFilial = new Map();
+  const semFilial = [];
+
+  for (const item of estoque || []) {
+    const filialId = item && item.filial_id;
+    if (!filialId || (typeof filialId === 'string' && filialId.trim() === '')) {
+      semFilial.push(item);
+      continue;
+    }
+
+    let itensDaFilial = porFilial.get(filialId);
+    if (!itensDaFilial) {
+      itensDaFilial = [];
+      porFilial.set(filialId, itensDaFilial);
+    }
+    itensDaFilial.push(item);
+  }
+
+  return {
+    porFilial,
+    semFilial,
+    tempoMs: performance.now() - inicio,
+  };
+}
+
+function configurarCabecalho(sheet) {
+  sheet.columns = [
+    { header: 'NUM SAP | DESENHO', key: 'sap', width: 20 },
+    { header: 'DESCRIÇÃO', key: 'desc', width: 40 },
+    { header: 'FABRICANTE', key: 'pn', width: 25 },
+    { header: 'QTDE ENTRADA', key: 'qtd', width: 15 },
+    { header: 'REFERÊNCIA', key: 'ref', width: 20 },
+    { header: 'UNID. MEDIDA', key: 'unid', width: 15 },
+    { header: 'NUM DA NOTA FISCAL', key: 'nf', width: 20 },
+    { header: 'FORNECEDOR / REGISTRO', key: 'fornecedor', width: 25 },
+    { header: 'CENTRO DE CUSTO - WBS', key: 'wbs', width: 25 },
+    { header: 'NOME CENTRO DE CUSTO / PROJETO', key: 'projeto', width: 35 },
+    { header: 'EMISSÃO NF', key: 'emi', width: 15 },
+    { header: 'RECEB. NF', key: 'rec', width: 15 },
+    { header: 'Nº PEDIDO DE COMPRA / CPV', key: 'doc', width: 25 },
+    { header: 'VLR. UNITÁRIO NOTA FISCAL', key: 'val', width: 25 },
+    { header: 'FILIAL', key: 'filial', width: 15 },
+    { header: 'DEPÓSITO', key: 'dep', width: 15 },
+    { header: 'ALOCAÇÃO', key: 'aloc', width: 20 },
+  ];
+
+  const linhaCabecalho = sheet.getRow(1);
+  linhaCabecalho.eachCell((cell) => {
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF2563EB' } };
+    cell.font = { color: { argb: 'FFFFFFFF' }, bold: true };
+    cell.alignment = { vertical: 'middle', horizontal: 'center' };
+    cell.border = {
+      top: { style: 'thin' },
+      left: { style: 'thin' },
+      bottom: { style: 'thin' },
+      right: { style: 'thin' },
+    };
+  });
+  linhaCabecalho.height = 25;
+}
+
+function adicionarItemNaAba(sheet, item) {
+  sheet.addRow({
+    sap: item.desenho_sap || '-',
+    desc: item.descricao || '-',
+    pn: item.part_number || '-',
+    qtd: item.quantidade_disponivel || 0,
+    ref: item.referencia || '-',
+    unid: item.unidade_medida || 'Unid',
+    nf: item.nf_entrada || '-',
+    fornecedor: item.fornecedor || '-',
+    wbs: item.wbs || '-',
+    projeto: item.nome_projeto || '-',
+    emi: item.emissao_nf || '-',
+    rec: item.receb_nf || '-',
+    doc: item.documento_compras || '-',
+    val: item.valor_unitario || 0,
+    filial: item.filial_id || '-',
+    dep: item.deposito || '-',
+    aloc: item.alocacao || '-',
+  });
+}
+
+async function executar() {
+  const inicioTotalWorker = performance.now();
+  const eluAntesWorker = performance.eventLoopUtilization();
+  const atrasoWorker = monitorEventLoopDelay({ resolution: 10 });
+  atrasoWorker.enable();
+
+  try {
+    const filiais = Array.isArray(workerData.filiais) ? workerData.filiais : [];
+    const estoque = Array.isArray(workerData.estoque) ? workerData.estoque : [];
+    const caminhoCompleto = workerData.caminhoCompleto;
+
+    if (typeof caminhoCompleto !== 'string' || !caminhoCompleto.trim()) {
+      throw new Error('Caminho de destino do backup nao informado ao Worker.');
+    }
+
+    const fasesMs = {};
+
+    let inicioFase = performance.now();
+    const { porFilial, semFilial } = agruparEstoquePorFilial(estoque);
+    fasesMs.agrupamento = performance.now() - inicioFase;
+
+    inicioFase = performance.now();
+    const workbook = new ExcelJS.Workbook();
+    workbook.creator = 'NexusLog Auto-Backup';
+    workbook.created = new Date();
+
+    if (filiais.length === 0) {
+      console.log('⚠️ [BACKUP EXCEL] Nenhuma filial encontrada. Gerando aba unica Estoque Geral.');
+      const sheetGeral = workbook.addWorksheet('Estoque Geral');
+      configurarCabecalho(sheetGeral);
+      for (const item of estoque) adicionarItemNaAba(sheetGeral, item);
+    } else {
+      for (const filial of filiais) {
+        const codigoFilial = filial.codigo || filial.id;
+        const nomeAba = `Estoque ${codigoFilial}`.substring(0, 31);
+        const sheetFilial = workbook.addWorksheet(nomeAba);
+        configurarCabecalho(sheetFilial);
+
+        const itensDestaFilial = porFilial.get(codigoFilial) || [];
+        for (const item of itensDestaFilial) adicionarItemNaAba(sheetFilial, item);
+      }
+
+      if (semFilial.length > 0) {
+        console.log(`⚠️ [BACKUP EXCEL] Encontrados ${semFilial.length} itens sem filial atribuida.`);
+        const sheetSemFilial = workbook.addWorksheet('Sem Filial');
+        configurarCabecalho(sheetSemFilial);
+        for (const item of semFilial) adicionarItemNaAba(sheetSemFilial, item);
+      }
+    }
+    fasesMs.montagemExcel = performance.now() - inicioFase;
+
+    fs.mkdirSync(path.dirname(caminhoCompleto), { recursive: true });
+    inicioFase = performance.now();
+    await workbook.xlsx.writeFile(caminhoCompleto);
+    fasesMs.gravacaoXlsx = performance.now() - inicioFase;
+
+    atrasoWorker.disable();
+    const eluWorker = performance.eventLoopUtilization(eluAntesWorker);
+    const diagnosticoWorker = {
+      threadId,
+      duracaoTotalMs: Number((performance.now() - inicioTotalWorker).toFixed(1)),
+      eventLoopUtilizacaoPercentual: Number(((eluWorker.utilization || 0) * 100).toFixed(1)),
+      eventLoopAtraso: {
+        amostras: Number(atrasoWorker.count || 0),
+        mediaMs: Number.isFinite(atrasoWorker.mean) ? Number((atrasoWorker.mean / 1e6).toFixed(2)) : null,
+        maximoMs: Number.isFinite(atrasoWorker.max) ? Number((atrasoWorker.max / 1e6).toFixed(2)) : null,
+        p95Ms: Number.isFinite(atrasoWorker.percentile(95)) ? Number((atrasoWorker.percentile(95) / 1e6).toFixed(2)) : null,
+        p99Ms: Number.isFinite(atrasoWorker.percentile(99)) ? Number((atrasoWorker.percentile(99) / 1e6).toFixed(2)) : null,
+      },
+    };
+
+    parentPort.postMessage({
+      sucesso: true,
+      fasesMs: Object.fromEntries(
+        Object.entries(fasesMs).map(([fase, valor]) => [fase, Number(valor.toFixed(1))])
+      ),
+      registrosEstoque: estoque.length,
+      totalFiliais: filiais.length,
+      diagnosticoWorker,
+    });
+  } catch (erro) {
+    atrasoWorker.disable();
+    parentPort.postMessage({
+      sucesso: false,
+      erro: {
+        mensagem: erro && erro.message ? erro.message : String(erro),
+        stack: erro && erro.stack ? erro.stack : null,
+      },
+    });
+  } finally {
+    parentPort.close();
+  }
+}
+
+executar();
