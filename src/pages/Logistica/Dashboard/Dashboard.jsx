@@ -163,11 +163,13 @@ export default function Dashboard() {
     };
 
     const agendarAtualizacaoSocket = () => {
-      if (timerSocket) clearTimeout(timerSocket);
+      // Agrupa eventos dentro de uma janela fixa. Nao reinicia o timer,
+      // evitando que uma sequencia longa de eventos adie a atualizacao.
+      if (timerSocket) return;
       timerSocket = setTimeout(() => {
         timerSocket = null;
         buscarDados(true);
-      }, 300);
+      }, 1200);
     };
 
     buscarDados();
