@@ -51,6 +51,9 @@ function obterMetricasDesempenhoBackupExcel() {
       execucoes: metricasBackupExcel.workerExecucoes,
       falhas: metricasBackupExcel.workerFalhas,
     },
+    // Exposicao aditiva: preserva os campos existentes e permite confirmar
+    // reutilizacao de threads, fila, falhas e reinicializacoes no monitor.
+    workerPool: backupExcelWorkerPool.obterMetricas(),
     ultimaExecucao: metricasBackupExcel.ultimaExecucao,
     mediasFasesMs: mediasMs,
   };
@@ -82,13 +85,19 @@ const TAMANHO_PAGINA_BACKUP = 1000;
 const CONCORRENCIA_PAGINACAO_BACKUP = 4;
 const CAMINHO_WORKER = path.join(__dirname, '../workers/backupExcelWorker.js');
 
+function obterTamanhoWorkerPool() {
+  const informado = Number(process.env.NEXUSLOG_WORKER_POOL_SIZE);
+  if (!Number.isFinite(informado) || informado <= 0) return 1;
+  return Math.max(1, Math.min(3, Math.floor(informado)));
+}
+
 // Pool compartilhado e persistente. O padrao e 1 thread: a VM tem 4 vCPUs,
 // mas PocketBase, API e sistema operacional tambem disputam esses recursos.
-// A variavel NEXUSLOG_WORKER_POOL_SIZE permite ajuste controlado (1 a 3).
+// Ajuste opcional via NEXUSLOG_WORKER_POOL_SIZE (1 a 3); manter 1 por enquanto.
 const backupExcelWorkerPool = new WorkerPool({
   workerPath: CAMINHO_WORKER,
   workerName: 'NexusLog-Backup-Excel',
-  size: 1,
+  size: obterTamanhoWorkerPool(),
   maxQueueSize: 2,
   taskTimeoutMs: 10 * 60 * 1000,
 });
