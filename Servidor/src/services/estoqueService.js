@@ -27,6 +27,11 @@ const metricasDesempenhoEstoque = {
   tempoReservasTotalMs: 0,
   tempoFormatacaoTotalMs: 0,
   tempoServicoTotalMs: 0,
+  tempoLeituraVinculosTotalMs: 0,
+  tempoAgrupamentoVinculosTotalMs: 0,
+  tempoPreparacaoCrossdockTotalMs: 0,
+  tempoDistribuicaoReservasTotalMs: 0,
+  tempoFiltroSolicitacoesTotalMs: 0,
   ultimaListagem: null,
   resposta: {
     totalRespostas: 0,
@@ -50,12 +55,22 @@ function registrarMetricasListagem(metrica) {
   metricasDesempenhoEstoque.tempoReservasTotalMs += metrica.tempoReservasMs || 0;
   metricasDesempenhoEstoque.tempoFormatacaoTotalMs += metrica.tempoFormatacaoMs || 0;
   metricasDesempenhoEstoque.tempoServicoTotalMs += metrica.tempoTotalServicoMs || 0;
+  metricasDesempenhoEstoque.tempoLeituraVinculosTotalMs += metrica.tempoLeituraVinculosMs || 0;
+  metricasDesempenhoEstoque.tempoAgrupamentoVinculosTotalMs += metrica.tempoAgrupamentoVinculosMs || 0;
+  metricasDesempenhoEstoque.tempoPreparacaoCrossdockTotalMs += metrica.tempoPreparacaoCrossdockMs || 0;
+  metricasDesempenhoEstoque.tempoDistribuicaoReservasTotalMs += metrica.tempoDistribuicaoReservasMs || 0;
+  metricasDesempenhoEstoque.tempoFiltroSolicitacoesTotalMs += metrica.tempoFiltroSolicitacoesMs || 0;
   metricasDesempenhoEstoque.ultimaListagem = {
     ...metrica,
     tempoBuscaMs: arredondarMs(metrica.tempoBuscaMs),
     tempoReservasMs: arredondarMs(metrica.tempoReservasMs),
     tempoFormatacaoMs: arredondarMs(metrica.tempoFormatacaoMs),
     tempoTotalServicoMs: arredondarMs(metrica.tempoTotalServicoMs),
+    tempoFiltroSolicitacoesMs: arredondarMs(metrica.tempoFiltroSolicitacoesMs),
+    tempoLeituraVinculosMs: arredondarMs(metrica.tempoLeituraVinculosMs),
+    tempoAgrupamentoVinculosMs: arredondarMs(metrica.tempoAgrupamentoVinculosMs),
+    tempoPreparacaoCrossdockMs: arredondarMs(metrica.tempoPreparacaoCrossdockMs),
+    tempoDistribuicaoReservasMs: arredondarMs(metrica.tempoDistribuicaoReservasMs),
   };
 }
 
@@ -90,6 +105,11 @@ function obterMetricasDesempenhoEstoque() {
     tempoMedioReservasMs: arredondarMs(total ? metricasDesempenhoEstoque.tempoReservasTotalMs / total : 0),
     tempoMedioFormatacaoMs: arredondarMs(total ? metricasDesempenhoEstoque.tempoFormatacaoTotalMs / total : 0),
     tempoMedioServicoMs: arredondarMs(total ? metricasDesempenhoEstoque.tempoServicoTotalMs / total : 0),
+    tempoMedioFiltroSolicitacoesMs: arredondarMs(total ? metricasDesempenhoEstoque.tempoFiltroSolicitacoesTotalMs / total : 0),
+    tempoMedioLeituraVinculosMs: arredondarMs(total ? metricasDesempenhoEstoque.tempoLeituraVinculosTotalMs / total : 0),
+    tempoMedioAgrupamentoVinculosMs: arredondarMs(total ? metricasDesempenhoEstoque.tempoAgrupamentoVinculosTotalMs / total : 0),
+    tempoMedioPreparacaoCrossdockMs: arredondarMs(total ? metricasDesempenhoEstoque.tempoPreparacaoCrossdockTotalMs / total : 0),
+    tempoMedioDistribuicaoReservasMs: arredondarMs(total ? metricasDesempenhoEstoque.tempoDistribuicaoReservasTotalMs / total : 0),
     ultimaListagem: metricasDesempenhoEstoque.ultimaListagem,
     resposta: {
       totalRespostas: resposta.totalRespostas,
@@ -208,6 +228,11 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
       indiceCrossdockConstruido: false,
       tempoConsultaSolicitacoesMs: 0,
       tempoConsultaVinculosMs: 0,
+      tempoFiltroSolicitacoesMs: 0,
+      tempoLeituraVinculosMs: 0,
+      tempoAgrupamentoVinculosMs: 0,
+      tempoPreparacaoCrossdockMs: 0,
+      tempoDistribuicaoReservasMs: 0,
       tempoIndiceCrossdockMs: 0,
     });
   }
@@ -242,6 +267,7 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
     diagnostico.tempoConsultaSolicitacoesMs = resultadoPendentes.tempoMs || 0;
   }
 
+  const inicioFiltroSolicitacoes = performance.now();
   const pendentesFiltradas = pendentes.filter((solicitacao) => {
     if (String(solicitacao.id) === excluirSolicitacaoId) return false;
     if (!dataReferencia) return true;
@@ -252,7 +278,10 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
     return String(solicitacao.id) < excluirSolicitacaoId;
   });
 
-  if (diagnostico) diagnostico.solicitacoesConsideradas = pendentesFiltradas.length;
+  if (diagnostico) {
+    diagnostico.solicitacoesConsideradas = pendentesFiltradas.length;
+    diagnostico.tempoFiltroSolicitacoesMs = arredondarMs(performance.now() - inicioFiltroSolicitacoes);
+  }
   if (pendentesFiltradas.length === 0) return reservas;
 
   const idsSolicitacoes = pendentesFiltradas.map((item) => item.id);
@@ -274,6 +303,8 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
         })
       : Promise.resolve([]),
   ]);
+  const tempoLeituraVinculosMs = performance.now() - inicioConsultaVinculos;
+  const inicioAgrupamentoVinculos = performance.now();
 
   const itensPorSolicitacao = new Map();
   for (const item of itensPendentes) {
@@ -308,9 +339,14 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
   if (diagnostico) {
     diagnostico.itensSolicitacao = itensPendentes.length;
     diagnostico.notasFiscais = notasFiscais.length;
+    diagnostico.tempoLeituraVinculosMs = arredondarMs(tempoLeituraVinculosMs);
+    diagnostico.tempoAgrupamentoVinculosMs = arredondarMs(performance.now() - inicioAgrupamentoVinculos);
+    // Mantido para compatibilidade: este campo continua medindo a leitura
+    // mais a montagem dos mapas e a identificação dos Crossdockings sem vínculo.
     diagnostico.tempoConsultaVinculosMs = arredondarMs(performance.now() - inicioConsultaVinculos);
   }
 
+  const inicioPreparacaoCrossdock = performance.now();
   const solicitacoesPorId = new Map(
     pendentesFiltradas.map((solicitacao) => [String(solicitacao.id), solicitacao])
   );
@@ -435,6 +471,9 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
   const paresEncontradosEmOutraFilial = new Set();
   const chavesExatasEncontradas = new Set();
   let registrosComNFEPedido = 0;
+  if (diagnostico) {
+    diagnostico.tempoPreparacaoCrossdockMs = arredondarMs(performance.now() - inicioPreparacaoCrossdock);
+  }
   const inicioIndiceCrossdock = performance.now();
 
   if (chavesCrossdockNecessarias.size > 0) {
@@ -516,6 +555,7 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
     }
   };
 
+  const inicioDistribuicaoReservas = performance.now();
   for (const solicitacao of pendentesFiltradas) {
     const itens = itensPorSolicitacao.get(String(solicitacao.id)) || [];
 
@@ -596,6 +636,9 @@ const calcularReservasPendentes = async (estoques = [], opcoes = {}) => {
     }
   }
 
+  if (diagnostico) {
+    diagnostico.tempoDistribuicaoReservasMs = arredondarMs(performance.now() - inicioDistribuicaoReservas);
+  }
   return reservas;
 };
 
@@ -686,6 +729,11 @@ const listarEstoqueGeral = async (filial = '', incluirZerados = false) => {
       estoqueRegistrosComNFEPedido: 0,
       tempoConsultaSolicitacoesMs: 0,
       tempoConsultaVinculosMs: 0,
+      tempoFiltroSolicitacoesMs: 0,
+      tempoLeituraVinculosMs: 0,
+      tempoAgrupamentoVinculosMs: 0,
+      tempoPreparacaoCrossdockMs: 0,
+      tempoDistribuicaoReservasMs: 0,
       tempoIndiceCrossdockMs: 0,
       tempoBuscaMs: 0,
       tempoReservasMs: 0,
