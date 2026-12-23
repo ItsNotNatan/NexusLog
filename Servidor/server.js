@@ -92,6 +92,62 @@ io.on('connection', (socket) => {
 // =================================================================
 // ⚡ EMISSAO AUTOMATICA DE EVENTOS (O RADAR)
 // =================================================================
+// Agrupa eventos disparados por varias gravacoes da mesma operacao.
+// Isso evita que cada PATCH/POST de um lote force todas as telas a recarregar
+// a mesma lista repetidamente. O atraso e curto e configuravel.
+const EVENTOS_SOCKET_PENDENTES = new Map();
+const JANELA_AGRUPAMENTO_SOCKET_MS = (() => {
+  const valor = Number(process.env.SOCKET_EVENT_DEBOUNCE_MS || 400);
+  return Number.isFinite(valor) && valor >= 0 ? valor : 400;
+})();
+
+function emitirEventoSocketAgrupado(evento, payload) {
+  const pendente = EVENTOS_SOCKET_PENDENTES.get(evento);
+
+  if (pendente) {
+    if (evento === 'solicitacoes_atualizadas') {
+      const filialAnterior = pendente.payload?.filialOrigem
+        ? String(pendente.payload.filialOrigem)
+        : null;
+      const filialAtual = payload?.filialOrigem
+        ? String(payload.filialOrigem)
+        : null;
+      const mesmaFilial = filialAnterior && filialAtual && filialAnterior === filialAtual;
+      const idAnterior = pendente.payload?.id ? String(pendente.payload.id) : null;
+      const idAtual = payload?.id ? String(payload.id) : null;
+
+      // Se houver eventos de filiais diferentes ou filial desconhecida,
+      // emite sem filial para que nenhuma tela elegivel perca a atualizacao.
+      pendente.payload = {
+        id: idAnterior && idAtual && idAnterior === idAtual ? idAnterior : null,
+        filialOrigem: mesmaFilial ? filialAnterior : null,
+        timestamp: Date.now(),
+        eventosAgrupados: (Number(pendente.payload?.eventosAgrupados) || 1) + 1,
+      };
+    }
+    // Mantem a primeira janela de 400 ms: eventos continuos nao adiam
+    // indefinidamente a notificacao para as telas conectadas.
+    return;
+  }
+
+  const novoPendente = {
+    payload: evento === 'solicitacoes_atualizadas'
+      ? { ...(payload || {}), eventosAgrupados: 1 }
+      : payload,
+    timer: null,
+  };
+
+  novoPendente.timer = setTimeout(() => {
+    const atual = EVENTOS_SOCKET_PENDENTES.get(evento);
+    if (atual !== novoPendente) return;
+    EVENTOS_SOCKET_PENDENTES.delete(evento);
+    if (atual.payload === undefined) io.emit(evento);
+    else io.emit(evento, atual.payload);
+  }, JANELA_AGRUPAMENTO_SOCKET_MS);
+
+  EVENTOS_SOCKET_PENDENTES.set(evento, novoPendente);
+}
+
 app.use((req, res, next) => {
   if (['POST', 'PUT', 'DELETE', 'PATCH'].includes(req.method)) {
     res.on('finish', () => {
@@ -103,7 +159,7 @@ app.use((req, res, next) => {
 
         if (endpoint.includes('/estoque')) {
           console.log('\n📡 [SOCKET.IO] Alteração no Estoque!');
-          io.emit('estoque_atualizado');
+          emitirEventoSocketAgrupado('estoque_atualizado');
         } else if (
           endpoint.includes('/solicitacoes') ||
           endpoint.includes('/entrada') ||
@@ -126,21 +182,21 @@ app.use((req, res, next) => {
           }
 
           // Envia o payload com a filial (se descoberta). O frontend vai filtrar baseado nisto.
-          io.emit('solicitacoes_atualizadas', { 
-            id: idItem, 
+          emitirEventoSocketAgrupado('solicitacoes_atualizadas', {
+            id: idItem,
             filialOrigem: filialEnvolvida,
-            timestamp: Date.now()
+            timestamp: Date.now(),
           });
           
         } else if (endpoint.includes('/filiais')) {
           console.log('\n📡 [SOCKET.IO] Filial adicionada/removida!');
-          io.emit('filiais_atualizadas');
+          emitirEventoSocketAgrupado('filiais_atualizadas');
         } else if (endpoint.includes('/usuarios')) {
           console.log('\n📡 [SOCKET.IO] Utilizador alterado!');
-          io.emit('usuarios_atualizados');
+          emitirEventoSocketAgrupado('usuarios_atualizados');
         } else if (endpoint.includes('/configuracoes')) {
           console.log('\n📡 [SOCKET.IO] Configuração (Target) alterada!');
-          io.emit('configuracoes_atualizadas');
+          emitirEventoSocketAgrupado('configuracoes_atualizadas');
         }
       }
     });
