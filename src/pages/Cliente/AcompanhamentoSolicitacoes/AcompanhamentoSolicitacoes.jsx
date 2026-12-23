@@ -2,7 +2,7 @@
 // ARQUIVO: src/pages/Cliente/AcompanhamentoSolicitacoes/AcompanhamentoSolicitacoes.jsx
 // DESCRIÇÃO: Tabela principal com Data de Necessidade apenas para o tipo "Material"
 // =================================================================
-import React, { useState, useEffect, useContext, useMemo } from "react";
+import React, { useState, useEffect, useContext, useMemo, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import "./AcompanhamentoSolicitacoes.css";
 import {
@@ -166,6 +166,8 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
   }, [estoqueAtual, perfil, navigate, showAlert, carregandoInicial]);
 
   const [dadosTabela, setDadosTabela] = useState([]);
+  const dadosTabelaRef = useRef([]);
+  useEffect(() => { dadosTabelaRef.current = dadosTabela; }, [dadosTabela]);
   const [estoque, setEstoque] = useState([]);
   // Total real informado pelo backend (sem depender do limite de registros carregados).
   const [totalSolicitacoesBackend, setTotalSolicitacoesBackend] = useState(0);
@@ -232,7 +234,9 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
   useEffect(() => {
     if (perfil === 'cliente' && estoqueAtual === 'TODOS') return;
 
-    const processarESetarSolicitacoes = (novasSolicitacoes) => {
+    const processarESetarSolicitacoes = (novasSolicitacoes, opcoes = {}) => {
+      const mesclar = opcoes.mesclar === true;
+      const detalhesCompletosNovos = opcoes.detalhesCompletos === true;
       const idsCanceladosSet = new Set();
       novasSolicitacoes.forEach(sol => {
         if (sol.tipo === 'Cancelado' && sol.status !== 'Recusado' && sol.observacoes) {
@@ -305,7 +309,7 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
           textoBuscavel: textoBuscavel,
           itensRaw: item.itens || [],
           anexos: item.anexos || [],
-          detalhesCompletos: false,
+          detalhesCompletos: detalhesCompletosNovos,
           
           // ✨ EXPORTANDO O VALOR DE LINHAS PARA A TABELA VISUAL
           qtdMovimentada: detalhesQuantidade,
@@ -315,19 +319,32 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
 
       setDadosTabela(prevTabela => {
         const tabelaMapa = new Map(prevTabela.map(t => [t.idOriginal, t]));
-        return dadosFormatados.map(novo => {
+        const dadosComPreservacao = dadosFormatados.map(novo => {
           const antigo = tabelaMapa.get(novo.idOriginal);
-          if (antigo && antigo.detalhesCompletos) {
-            return { 
-              ...novo, 
-              itensRaw: antigo.itensRaw, 
-              anexos: antigo.anexos, 
-              observacoes_logistica: antigo.observacoes_logistica, 
-              detalhesCompletos: true 
+          // Uma atualização resumida não deve apagar detalhes que o usuário
+          // já abriu. Quando a atualização vem do endpoint de detalhes, porém,
+          // os dados novos substituem os detalhes antigos.
+          if (antigo && antigo.detalhesCompletos && !detalhesCompletosNovos) {
+            return {
+              ...novo,
+              itensRaw: antigo.itensRaw,
+              anexos: antigo.anexos,
+              observacoes_logistica: antigo.observacoes_logistica,
+              detalhesCompletos: true
             };
           }
           return novo;
         });
+
+        if (mesclar) {
+          dadosComPreservacao.forEach(novo => tabelaMapa.set(novo.idOriginal, novo));
+          const resultadoMesclado = Array.from(tabelaMapa.values());
+          dadosTabelaRef.current = resultadoMesclado;
+          return resultadoMesclado;
+        }
+
+        dadosTabelaRef.current = dadosComPreservacao;
+        return dadosComPreservacao;
       });
     };
 
@@ -425,6 +442,39 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
       }
     };
 
+    // Quando o Socket.IO informa um único ID que já está na tabela,
+    // atualiza somente essa solicitação. Se o ID não estiver carregado
+    // (ou for de um anexo/item), a tela usa a atualização completa como fallback.
+    const atualizarSolicitacaoPontual = async (id) => {
+      const idNormalizado = String(id || '').trim();
+      if (!idNormalizado) return false;
+
+      const linhaExistente = dadosTabelaRef.current.find(
+        linha => String(linha.idOriginal) === idNormalizado
+      );
+      if (!linhaExistente) return false;
+
+      try {
+        const resposta = await apiFetch(`/solicitacoes/${encodeURIComponent(idNormalizado)}/detalhes`);
+        if (!efeitoAtivo || !resposta?.sucesso || !resposta.dados) return false;
+
+        // Cancelamentos possuem vínculo visual com outra solicitação; nesse
+        // caso, a listagem completa preserva a lógica de associação entre elas.
+        if (resposta.dados.tipo === 'Cancelado' || resposta.dados.status === 'Cancelado') {
+          return false;
+        }
+
+        processarESetarSolicitacoes([resposta.dados], {
+          mesclar: true,
+          detalhesCompletos: true,
+        });
+        return true;
+      } catch (error) {
+        if (efeitoAtivo) console.warn('Falha ao atualizar solicitação pontual; será feita atualização completa.', error);
+        return false;
+      }
+    };
+
     const buscarDadosIniciais = async () => {
       try {
         setCarregando(true);
@@ -457,18 +507,49 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
     const SOCKET_URL = urlDoServidor();
     const socket = io(SOCKET_URL, { transports: ['websocket', 'polling'] });
 
+    let payloadAtualizacaoPendente = null;
+
+    const combinarPayloadAtualizacao = (anterior, atual) => {
+      if (!anterior) return atual || null;
+      if (!atual) return { ...anterior, id: null, filialOrigem: null };
+
+      const idAnterior = anterior.id ? String(anterior.id) : null;
+      const idAtual = atual.id ? String(atual.id) : null;
+      const filialAnterior = anterior.filialOrigem ? String(anterior.filialOrigem) : null;
+      const filialAtual = atual.filialOrigem ? String(atual.filialOrigem) : null;
+
+      return {
+        id: idAnterior && idAtual && idAnterior === idAtual ? idAnterior : null,
+        filialOrigem: filialAnterior && filialAtual && filialAnterior === filialAtual
+          ? filialAnterior
+          : null,
+      };
+    };
+
     socket.on('solicitacoes_atualizadas', (payload) => {
       if (payload && payload.filialOrigem && payload.filialOrigem !== estoqueAtual && estoqueAtual !== 'TODOS') return;
 
-      // Janela fixa: eventos que chegam enquanto o timer esta ativo sao
-      // agrupados, sem reiniciar a contagem e sem adiar a atualizacao
-      // indefinidamente durante operacoes com muitas gravacoes.
+      // Mantém a identificação do registro quando todos os eventos da janela
+      // apontam para o mesmo ID. IDs diferentes exigem atualização completa.
+      payloadAtualizacaoPendente = combinarPayloadAtualizacao(payloadAtualizacaoPendente, payload);
       if (timerAtualizacaoSolicitacoes) return;
-      timerAtualizacaoSolicitacoes = setTimeout(() => {
+
+      timerAtualizacaoSolicitacoes = setTimeout(async () => {
         timerAtualizacaoSolicitacoes = null;
-        atualizarSolicitacoes().catch((error) => {
+        const payloadProcessado = payloadAtualizacaoPendente;
+        payloadAtualizacaoPendente = null;
+
+        try {
+          const atualizouPontualmente = payloadProcessado?.id
+            ? await atualizarSolicitacaoPontual(payloadProcessado.id)
+            : false;
+
+          if (!atualizouPontualmente && efeitoAtivo) {
+            await atualizarSolicitacoes();
+          }
+        } catch (error) {
           if (efeitoAtivo) console.warn("Falha na atualização silenciosa via socket.", error);
-        });
+        }
       }, 1200);
     });
 
