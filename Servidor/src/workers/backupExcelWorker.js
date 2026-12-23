@@ -1,14 +1,19 @@
-// =================================================================
+// =====================================================================
 // ARQUIVO: src/workers/backupExcelWorker.js
-// DESCRICAO: Agrupa os registros e gera o XLSX fora do Event Loop da API.
-// =================================================================
+// DESCRICAO: Worker persistente para montar e gravar backups Excel.
+//            Recebe varias tarefas do WorkerPool sem recriar a thread.
+// =====================================================================
 'use strict';
 
-const { parentPort, workerData, threadId } = require('node:worker_threads');
+const { parentPort, threadId } = require('node:worker_threads');
 const ExcelJS = require('exceljs');
 const fs = require('node:fs');
 const path = require('node:path');
 const { performance, monitorEventLoopDelay } = require('node:perf_hooks');
+
+if (!parentPort) {
+  throw new Error('backupExcelWorker deve ser iniciado por uma Worker Thread.');
+}
 
 function agruparEstoquePorFilial(estoque) {
   const inicio = performance.now();
@@ -30,11 +35,7 @@ function agruparEstoquePorFilial(estoque) {
     itensDaFilial.push(item);
   }
 
-  return {
-    porFilial,
-    semFilial,
-    tempoMs: performance.now() - inicio,
-  };
+  return { porFilial, semFilial, tempoMs: performance.now() - inicio };
 }
 
 function configurarCabecalho(sheet) {
@@ -95,23 +96,30 @@ function adicionarItemNaAba(sheet, item) {
   });
 }
 
-async function executar() {
+function percentual(valor) {
+  return Number(((Number(valor) || 0) * 100).toFixed(1));
+}
+
+function nanosParaMs(valor) {
+  return Number.isFinite(valor) ? Number((valor / 1e6).toFixed(2)) : null;
+}
+
+async function executarBackup(dados) {
   const inicioTotalWorker = performance.now();
   const eluAntesWorker = performance.eventLoopUtilization();
   const atrasoWorker = monitorEventLoopDelay({ resolution: 10 });
   atrasoWorker.enable();
 
   try {
-    const filiais = Array.isArray(workerData.filiais) ? workerData.filiais : [];
-    const estoque = Array.isArray(workerData.estoque) ? workerData.estoque : [];
-    const caminhoCompleto = workerData.caminhoCompleto;
+    const filiais = Array.isArray(dados.filiais) ? dados.filiais : [];
+    const estoque = Array.isArray(dados.estoque) ? dados.estoque : [];
+    const caminhoCompleto = dados.caminhoCompleto;
 
     if (typeof caminhoCompleto !== 'string' || !caminhoCompleto.trim()) {
       throw new Error('Caminho de destino do backup nao informado ao Worker.');
     }
 
     const fasesMs = {};
-
     let inicioFase = performance.now();
     const { porFilial, semFilial } = agruparEstoquePorFilial(estoque);
     fasesMs.agrupamento = performance.now() - inicioFase;
@@ -122,7 +130,6 @@ async function executar() {
     workbook.created = new Date();
 
     if (filiais.length === 0) {
-      console.log('⚠️ [BACKUP EXCEL] Nenhuma filial encontrada. Gerando aba unica Estoque Geral.');
       const sheetGeral = workbook.addWorksheet('Estoque Geral');
       configurarCabecalho(sheetGeral);
       for (const item of estoque) adicionarItemNaAba(sheetGeral, item);
@@ -138,7 +145,6 @@ async function executar() {
       }
 
       if (semFilial.length > 0) {
-        console.log(`⚠️ [BACKUP EXCEL] Encontrados ${semFilial.length} itens sem filial atribuida.`);
         const sheetSemFilial = workbook.addWorksheet('Sem Filial');
         configurarCabecalho(sheetSemFilial);
         for (const item of semFilial) adicionarItemNaAba(sheetSemFilial, item);
@@ -156,28 +162,49 @@ async function executar() {
     const diagnosticoWorker = {
       threadId,
       duracaoTotalMs: Number((performance.now() - inicioTotalWorker).toFixed(1)),
-      eventLoopUtilizacaoPercentual: Number(((eluWorker.utilization || 0) * 100).toFixed(1)),
+      eventLoopUtilizacaoPercentual: percentual(eluWorker.utilization),
       eventLoopAtraso: {
         amostras: Number(atrasoWorker.count || 0),
-        mediaMs: Number.isFinite(atrasoWorker.mean) ? Number((atrasoWorker.mean / 1e6).toFixed(2)) : null,
-        maximoMs: Number.isFinite(atrasoWorker.max) ? Number((atrasoWorker.max / 1e6).toFixed(2)) : null,
-        p95Ms: Number.isFinite(atrasoWorker.percentile(95)) ? Number((atrasoWorker.percentile(95) / 1e6).toFixed(2)) : null,
-        p99Ms: Number.isFinite(atrasoWorker.percentile(99)) ? Number((atrasoWorker.percentile(99) / 1e6).toFixed(2)) : null,
+        mediaMs: nanosParaMs(atrasoWorker.mean),
+        maximoMs: nanosParaMs(atrasoWorker.max),
+        p95Ms: nanosParaMs(atrasoWorker.percentile(95)),
+        p99Ms: nanosParaMs(atrasoWorker.percentile(99)),
       },
     };
 
-    parentPort.postMessage({
-      sucesso: true,
+    return {
       fasesMs: Object.fromEntries(
         Object.entries(fasesMs).map(([fase, valor]) => [fase, Number(valor.toFixed(1))])
       ),
       registrosEstoque: estoque.length,
       totalFiliais: filiais.length,
       diagnosticoWorker,
-    });
-  } catch (erro) {
+    };
+  } finally {
     atrasoWorker.disable();
+  }
+}
+
+let processando = false;
+parentPort.on('message', async (mensagem) => {
+  const taskId = mensagem && mensagem.taskId;
+
+  if (processando) {
     parentPort.postMessage({
+      taskId,
+      sucesso: false,
+      erro: { mensagem: 'Worker recebeu uma tarefa enquanto ja estava ocupado.' },
+    });
+    return;
+  }
+
+  processando = true;
+  try {
+    const resultado = await executarBackup(mensagem && mensagem.payload ? mensagem.payload : {});
+    parentPort.postMessage({ taskId, sucesso: true, resultado });
+  } catch (erro) {
+    parentPort.postMessage({
+      taskId,
       sucesso: false,
       erro: {
         mensagem: erro && erro.message ? erro.message : String(erro),
@@ -185,8 +212,6 @@ async function executar() {
       },
     });
   } finally {
-    parentPort.close();
+    processando = false;
   }
-}
-
-executar();
+});
