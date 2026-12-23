@@ -663,7 +663,10 @@ const listarSolicitacoes = async (page = 1, limit = 10, busca = '', tipo = '', f
     idsItensParaConsulta.length > 0
       ? db.listarPorIds('solicitacoes_itens', 'solicitacao_id', idsItensParaConsulta, opcoesItens)
       : Promise.resolve([]),
-    cabecalho
+    // Listagens resumidas nao precisam consultar anexos: a tela de
+    // Acompanhamento carrega os dados completos pelo endpoint de detalhes
+    // somente quando a solicitacao e expandida. Evita varias consultas por IDs.
+    (cabecalho || resumido)
       ? Promise.resolve([])
       : db.listarPorIds('anexos', 'solicitacao_id', ids, opcoesAnexos),
     idsSemPL.length > 0
