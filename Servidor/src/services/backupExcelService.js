@@ -7,7 +7,7 @@ const ExcelJS = require('exceljs');
 const path = require('path');
 const fs = require('fs');
 const db = require('../db');
-const { performance } = require('node:perf_hooks');
+const { performance, monitorEventLoopDelay } = require('node:perf_hooks');
 
 // Metricas acumuladas em memoria; leitura somente pelo endpoint manual local.
 const metricasBackupExcel = {
@@ -111,6 +111,7 @@ async function gerarBackupExcel() {
   let registrosEstoque = 0;
   let totalFiliais = 0;
   let nomeArquivoGerado = null;
+  let diagnosticoGravacaoXlsx = null;
   metricasBackupExcel.emAndamento += 1;
 
   try {
@@ -229,10 +230,48 @@ async function gerarBackupExcel() {
     nomeArquivoGerado = nomeArquivo;
     fasesMs.montagemExcel = performance.now() - inicioMontagemExcel;
 
+    // Diagnostico isolado da gravacao: mede CPU consumida pelo processo da API
+    // e atraso do Event Loop durante a operacao. Isso ajuda a decidir se a
+    // serializacao/compactacao do XLSX merece ser executada em Worker Thread.
     const inicioGravacao = performance.now();
-    await workbook.xlsx.writeFile(caminhoCompleto);
-    fasesMs.gravacaoXlsx = performance.now() - inicioGravacao;
-    sucesso = true;
+    const cpuAntesGravacao = process.cpuUsage();
+    const eluAntesGravacao = performance.eventLoopUtilization();
+    const atrasoEventLoopGravacao = monitorEventLoopDelay({ resolution: 10 });
+    atrasoEventLoopGravacao.enable();
+
+    try {
+      await workbook.xlsx.writeFile(caminhoCompleto);
+      sucesso = true;
+    } finally {
+      atrasoEventLoopGravacao.disable();
+
+      const duracaoGravacaoMs = performance.now() - inicioGravacao;
+      const cpuGravacao = process.cpuUsage(cpuAntesGravacao);
+      const eluGravacao = performance.eventLoopUtilization(eluAntesGravacao);
+      const cpuProcessoMs = (cpuGravacao.user + cpuGravacao.system) / 1000;
+      const histograma = atrasoEventLoopGravacao;
+      const paraMs = (valorNs) => Number.isFinite(valorNs)
+        ? Number((valorNs / 1e6).toFixed(2))
+        : null;
+
+      diagnosticoGravacaoXlsx = {
+        duracaoMs: Number(duracaoGravacaoMs.toFixed(1)),
+        cpuProcessoMs: Number(cpuProcessoMs.toFixed(1)),
+        cpuPercentualDeUmNucleo: duracaoGravacaoMs > 0
+          ? Number(((cpuProcessoMs / duracaoGravacaoMs) * 100).toFixed(1))
+          : 0,
+        eventLoopUtilizacaoPercentual: Number(((eluGravacao.utilization || 0) * 100).toFixed(1)),
+        eventLoopAtraso: {
+          amostras: Number(histograma.count || 0),
+          mediaMs: paraMs(histograma.mean),
+          maximoMs: paraMs(histograma.max),
+          p95Ms: paraMs(histograma.percentile(95)),
+          p99Ms: paraMs(histograma.percentile(99)),
+        },
+        observacao: 'CPU mede o processo inteiro da API durante a gravacao; pode incluir outras requisicoes concorrentes.'
+      };
+      fasesMs.gravacaoXlsx = duracaoGravacaoMs;
+    }
     console.log(`✅ [BACKUP EXCEL] Concluído! Guardado em: ${caminhoCompleto}\n`);
   } catch (error) {
     erroMensagem = error && error.message ? error.message : String(error);
@@ -259,6 +298,7 @@ async function gerarBackupExcel() {
       registrosEstoque,
       totalFiliais,
       nomeArquivo: nomeArquivoGerado,
+      diagnosticoGravacaoXlsx,
       erro: erroMensagem,
     };
   }
