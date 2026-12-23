@@ -96,10 +96,26 @@ io.on('connection', (socket) => {
 // Isso evita que cada PATCH/POST de um lote force todas as telas a recarregar
 // a mesma lista repetidamente. O atraso e curto e configuravel.
 const EVENTOS_SOCKET_PENDENTES = new Map();
-const JANELA_AGRUPAMENTO_SOCKET_MS = (() => {
+
+// Eventos de estoque e solicitacoes costumam ocorrer em sequencia durante
+// operacoes em lote. Uma janela maior reduz recargas completas repetidas nas
+// telas, sem desligar o Socket.IO nem descartar o evento final.
+// Os demais eventos administrativos mantem a janela curta anterior.
+const JANELA_EVENTOS_GERAIS_SOCKET_MS = (() => {
   const valor = Number(process.env.SOCKET_EVENT_DEBOUNCE_MS || 400);
   return Number.isFinite(valor) && valor >= 0 ? valor : 400;
 })();
+const JANELA_EVENTOS_FREQUENTES_SOCKET_MS = (() => {
+  const valor = Number(process.env.SOCKET_FREQUENT_EVENT_DEBOUNCE_MS || 1000);
+  return Number.isFinite(valor) && valor >= 0 ? valor : 1000;
+})();
+
+function obterJanelaEventoSocketMs(evento) {
+  if (evento === 'estoque_atualizado' || evento === 'solicitacoes_atualizadas') {
+    return JANELA_EVENTOS_FREQUENTES_SOCKET_MS;
+  }
+  return JANELA_EVENTOS_GERAIS_SOCKET_MS;
+}
 
 function emitirEventoSocketAgrupado(evento, payload) {
   const pendente = EVENTOS_SOCKET_PENDENTES.get(evento);
@@ -143,7 +159,7 @@ function emitirEventoSocketAgrupado(evento, payload) {
     EVENTOS_SOCKET_PENDENTES.delete(evento);
     if (atual.payload === undefined) io.emit(evento);
     else io.emit(evento, atual.payload);
-  }, JANELA_AGRUPAMENTO_SOCKET_MS);
+  }, obterJanelaEventoSocketMs(evento));
 
   EVENTOS_SOCKET_PENDENTES.set(evento, novoPendente);
 }
