@@ -1,13 +1,13 @@
 // =================================================================
 // ARQUIVO: src/services/backupExcelService.js
 // DESCRICAO: Consulta os dados do backup no processo principal e delega
-//            agrupamento, montagem e gravacao do XLSX a um Worker Thread.
+//            agrupamento, montagem e gravacao do XLSX ao Worker Pool.
 // =================================================================
 'use strict';
 
 const path = require('node:path');
 const fs = require('node:fs');
-const { Worker } = require('node:worker_threads');
+const { WorkerPool } = require('../workers/workerPool');
 const { performance, monitorEventLoopDelay } = require('node:perf_hooks');
 const db = require('../db');
 
@@ -82,6 +82,17 @@ const TAMANHO_PAGINA_BACKUP = 1000;
 const CONCORRENCIA_PAGINACAO_BACKUP = 4;
 const CAMINHO_WORKER = path.join(__dirname, '../workers/backupExcelWorker.js');
 
+// Pool compartilhado e persistente. O padrao e 1 thread: a VM tem 4 vCPUs,
+// mas PocketBase, API e sistema operacional tambem disputam esses recursos.
+// A variavel NEXUSLOG_WORKER_POOL_SIZE permite ajuste controlado (1 a 3).
+const backupExcelWorkerPool = new WorkerPool({
+  workerPath: CAMINHO_WORKER,
+  workerName: 'NexusLog-Backup-Excel',
+  size: 1,
+  maxQueueSize: 2,
+  taskTimeoutMs: 10 * 60 * 1000,
+});
+
 async function carregarEstoqueParaBackup() {
   const opcoes = { fields: CAMPOS_ESTOQUE_BACKUP };
 
@@ -99,72 +110,8 @@ async function carregarEstoqueParaBackup() {
 }
 
 function executarNoWorker(dados) {
-  return new Promise((resolve, reject) => {
-    let respostaRecebida = false;
-    let encerrado = false;
-    let worker;
-
-    try {
-      worker = new Worker(CAMINHO_WORKER, {
-        workerData: dados,
-        name: 'NexusLog-Backup-Excel',
-      });
-    } catch (erro) {
-      reject(erro);
-      return;
-    }
-
-    worker.on('message', (mensagem) => {
-      if (respostaRecebida) return;
-      respostaRecebida = true;
-
-      if (mensagem && mensagem.sucesso === true) {
-        resolve(mensagem);
-        return;
-      }
-
-      const erro = new Error(
-        mensagem && mensagem.erro && mensagem.erro.mensagem
-          ? mensagem.erro.mensagem
-          : 'O Worker do backup Excel retornou uma resposta invalida.'
-      );
-      if (mensagem && mensagem.erro && mensagem.erro.stack) {
-        erro.stack = mensagem.erro.stack;
-      }
-      reject(erro);
-    });
-
-    worker.on('error', (erro) => {
-      if (respostaRecebida) return;
-      respostaRecebida = true;
-      reject(erro);
-    });
-
-    worker.on('exit', (codigo) => {
-      encerrado = true;
-      if (!respostaRecebida) {
-        respostaRecebida = true;
-        reject(new Error(
-          codigo === 0
-            ? 'O Worker do backup Excel encerrou sem devolver o resultado.'
-            : `O Worker do backup Excel encerrou com codigo ${codigo}.`
-        ));
-      }
-    });
-
-    // Protecao contra um worker que fique ativo sem enviar resultado.
-    // O limite e deliberadamente amplo para nao interromper backups grandes.
-    const timeout = setTimeout(() => {
-      if (respostaRecebida || encerrado) return;
-      respostaRecebida = true;
-      worker.terminate().catch(() => {});
-      reject(new Error('Tempo limite excedido ao gerar o backup Excel no Worker.'));
-    }, 10 * 60 * 1000);
-    if (typeof timeout.unref === 'function') timeout.unref();
-
-    const limparTimeout = () => clearTimeout(timeout);
-    worker.once('exit', limparTimeout);
-    worker.once('error', limparTimeout);
+  return backupExcelWorkerPool.executar(dados, {
+    timeoutMs: 10 * 60 * 1000,
   });
 }
 
@@ -201,7 +148,7 @@ async function gerarBackupExcel() {
   metricasBackupExcel.emAndamento += 1;
 
   try {
-    console.log('\n📊 [BACKUP EXCEL] Iniciando a geracao do backup via Worker Thread...');
+    console.log('\n📊 [BACKUP EXCEL] Iniciando a geracao do backup pelo Worker Pool...');
 
     let inicioFase = performance.now();
     const filiais = await db.listar('filiais');
