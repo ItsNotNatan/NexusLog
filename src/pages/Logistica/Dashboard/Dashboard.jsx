@@ -99,7 +99,7 @@ export default function Dashboard() {
         if (!silencioso && ativo) setCarregando(true);
 
         const filtroFilial = estoqueAtual && estoqueAtual !== 'TODOS' ? `&filial=${estoqueAtual}` : '';
-        const resultado = await apiFetch(`/solicitacoes/listar?limit=1000${filtroFilial}`);
+        const resultado = await apiFetch(`/solicitacoes/listar?limit=1000${filtroFilial}&cabecalho=true`);
 
         if (ativo && resultado?.sucesso && Array.isArray(resultado.dados)) {
           const dadosValidos = resultado.dados.filter(item => {
