@@ -2,12 +2,12 @@
 // ARQUIVO: src/components/TabelaDemandas/TabelaDemandas.jsx
 // DESCRIÇÃO: Tabela de listagem com duplo-clique para ver Itens da Solicitação
 // =================================================================
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { Search, X, PackageOpen, Loader, ArrowUpRight, ArrowDownLeft, ArrowRightLeft, RotateCcw, XCircle, FileText, Edit, ChevronLeft, ChevronRight } from 'lucide-react'; 
 
 import { apiFetch } from '../../services/api';
 
-export default function TabelaDemandas({ dados = [] }) {
+export default function TabelaDemandas({ dados = [], contagensPorId = null }) {
   const [modalAberto, setModalAberto] = useState(false);
   const [itemSelecionado, setItemSelecionado] = useState(null);
   const [historicoItem, setHistoricoItem] = useState([]);
@@ -94,7 +94,9 @@ export default function TabelaDemandas({ dados = [] }) {
     setPaginaAtual(1);
   }, [termoPesquisa, filtoStatus, dados]);
 
-  const dadosFiltrados = dados.filter((linha) => {
+  // Os filtros dependem dos dados-base e dos controles, nao do relogio de SLA.
+  // Com useMemo, a tabela nao percorre todos os registros a cada atualizacao de 1s.
+  const dadosFiltrados = useMemo(() => dados.filter((linha) => {
     const termo = termoPesquisa.toLowerCase();
 
     const batePesquisa =
@@ -108,13 +110,19 @@ export default function TabelaDemandas({ dados = [] }) {
       (linha.status && linha.status === filtoStatus);
 
     return batePesquisa && bateStatus;
-  });
+  }), [dados, termoPesquisa, filtoStatus]);
 
   const totalPaginas = Math.ceil(dadosFiltrados.length / itensPorPagina) || 1;
   const indexInicio = (paginaAtual - 1) * itensPorPagina;
-  const itensPaginados = dadosFiltrados.slice(indexInicio, indexInicio + itensPorPagina);
+  const itensPaginados = useMemo(
+    () => dadosFiltrados.slice(indexInicio, indexInicio + itensPorPagina),
+    [dadosFiltrados, indexInicio]
+  );
 
-  const listaStatusUnicos = ['Todos os Status', ...new Set(dados.map(item => item.status).filter(Boolean))];
+  const listaStatusUnicos = useMemo(
+    () => ['Todos os Status', ...new Set(dados.map(item => item.status).filter(Boolean))],
+    [dados]
+  );
 
   return (
     <div className="tabela-cartao" style={{ position: 'relative', display: 'flex', flexDirection: 'column', height: '100%' }}>
@@ -169,7 +177,9 @@ export default function TabelaDemandas({ dados = [] }) {
           <tbody>
             {itensPaginados.map((linha, index) => {
               const isEntrada = linha.tipo === 'Entrada' || linha.tipo === 'Reintegracao' || linha.tipo === 'Reintegração';
-              const isExpirado = linha.contagemStatus === 'expirado';
+              const contagemSla = contagensPorId?.get(String(linha.id));
+              const textoContagem = contagemSla?.texto ?? linha.contagem;
+              const statusContagem = contagemSla?.cor ?? linha.contagemStatus;
 
               return (
                 <tr
@@ -202,7 +212,7 @@ export default function TabelaDemandas({ dados = [] }) {
                         fontSize: '0.75rem', fontWeight: '600', fontFamily: 'monospace, sans-serif',
                         backgroundColor: '#f8fafc', color: '#475569', border: '1px dashed #cbd5e1'
                       }}>
-                        {linha.contagem}
+                        {textoContagem}
                       </span>
                     ) : linha.qtdMovimentada ? (
                       <span style={{
@@ -215,7 +225,7 @@ export default function TabelaDemandas({ dados = [] }) {
                       }}>
                         {isEntrada ? '+' : '-'}{linha.qtdMovimentada} <span style={{ fontSize: '0.65rem', fontWeight: 'normal' }}>{linha.unidadeMedida}</span>
                       </span>
-                    ) : linha.contagemStatus ? (
+                    ) : statusContagem ? (
                       <span style={{
                         display: 'inline-block',
                         padding: '6px 12px',
@@ -225,22 +235,22 @@ export default function TabelaDemandas({ dados = [] }) {
                         fontFamily: 'monospace, sans-serif',
                         textAlign: 'center',
                         minWidth: '95px',
-                        backgroundColor: linha.contagemStatus === 'expirado' ? '#fef2f2' : '#ffffff',
-                        color: linha.contagemStatus === 'verde' ? '#059669' : 
-                               linha.contagemStatus === 'amarelo' ? '#d97706' : 
-                               linha.contagemStatus === 'vermelho' ? '#dc2626' : 
-                               linha.contagemStatus === 'expirado' ? '#b91c1c' : '#475569',
+                        backgroundColor: statusContagem === 'expirado' ? '#fef2f2' : '#ffffff',
+                        color: statusContagem === 'verde' ? '#059669' : 
+                               statusContagem === 'amarelo' ? '#d97706' : 
+                               statusContagem === 'vermelho' ? '#dc2626' : 
+                               statusContagem === 'expirado' ? '#b91c1c' : '#475569',
                         border: `2px solid ${
-                               linha.contagemStatus === 'verde' ? '#10b981' : 
-                               linha.contagemStatus === 'amarelo' ? '#f59e0b' : 
-                               linha.contagemStatus === 'vermelho' ? '#ef4444' : 
-                               linha.contagemStatus === 'expirado' ? '#b91c1c' : '#cbd5e1'}`,
-                        boxShadow: linha.contagemStatus === 'expirado' ? '0 0 8px rgba(220, 38, 38, 0.4)' : 'none'
+                               statusContagem === 'verde' ? '#10b981' : 
+                               statusContagem === 'amarelo' ? '#f59e0b' : 
+                               statusContagem === 'vermelho' ? '#ef4444' : 
+                               statusContagem === 'expirado' ? '#b91c1c' : '#cbd5e1'}`,
+                        boxShadow: statusContagem === 'expirado' ? '0 0 8px rgba(220, 38, 38, 0.4)' : 'none'
                       }}>
-                        {linha.contagem}
+                        {textoContagem}
                       </span>
                     ) : (
-                      <span className="texto-cinza fonte-negrito">{linha.contagem || '-'}</span>
+                      <span className="texto-cinza fonte-negrito">{textoContagem || '-'}</span>
                     )}
                   </td>
 
