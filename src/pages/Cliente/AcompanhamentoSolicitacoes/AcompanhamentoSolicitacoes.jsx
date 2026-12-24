@@ -188,6 +188,24 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
     tipo: '', id: '', solicitante: '', wbs: '', sap: '', nf: '', pl: '', filial: '', destino: '', statusExibicao: ''
   });
 
+  // Limpa somente os filtros avançados do modal, preservando a busca,
+  // a aba de operação e os filtros de status que ficam fora do modal.
+  const handleLimparFiltros = () => {
+    setFiltrosAvancados({
+      tipo: '',
+      id: '',
+      solicitante: '',
+      wbs: '',
+      sap: '',
+      nf: '',
+      pl: '',
+      filial: '',
+      destino: '',
+      statusExibicao: '',
+    });
+    setPaginaAtual(1);
+  };
+
   const [editandoDataId, setEditandoDataId] = useState(null);
   const [dataTemporaria, setDataTemporaria] = useState("");
 
