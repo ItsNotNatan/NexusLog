@@ -164,8 +164,39 @@ const erroDeRegraEstoque = (mensagem, codigo = 'SALDO_INSUFICIENTE') => {
   return erro;
 };
 
+// Projecao enxuta usada na validacao/aprovacao de solicitacoes.
+// Mantem todos os campos lidos pelos calculos de reserva, vinculo de itens,
+// Crossdocking e criacao de linhas derivadas no estoque, sem transferir
+// colunas que esses fluxos nao utilizam.
+const CAMPOS_ESTOQUE_APROVACAO = [
+  'id',
+  'material_id',
+  'filial_id',
+  'desenho_sap',
+  'part_number',
+  'fabricante',
+  'descricao',
+  'nf_entrada',
+  'documento_compras',
+  'quantidade_disponivel',
+  'status',
+  'wbs',
+  'nome_projeto',
+  'is_transferencia',
+  'alocacao',
+  'fornecedor',
+  'referencia',
+  'unidade_medida',
+  'emissao_nf',
+  'receb_nf',
+  'valor_unitario',
+  'centro',
+  'deposito',
+].join(',');
+
 const carregarEstoqueDaFilial = async (filialId) => db.listar('estoque', {
   filter: db.f('filial_id = {:filial}', { filial: String(filialId || '') }),
+  fields: CAMPOS_ESTOQUE_APROVACAO,
 });
 
 const encontrarEstoqueDoItem = (item, estoqueFilial) => {
@@ -748,6 +779,9 @@ const listarSolicitacoes = async (page = 1, limit = 10, busca = '', tipo = '', f
       data_necessidade: sol.data_necessidade,
 
       dataAprovacaoPL: dataAprovacaoValida,
+      // Informa se a data de aprovação precisou ser estimada por updated_at.
+      // O frontend só calcula risco quando existe a data real persistida.
+      dataAprovacaoInferida: !sol.data_aprovacao_pl && sol.status !== 'Pendente',
       prazoFinalizacao: sol.prazo_finalizacao_pl,
       criacaoPl: formatarDataBrasil(dataAprovacaoValida),
       dataFinalizacaoISO: sol.status === 'Concluído' && sol.updated_at ? sol.updated_at : null,
@@ -831,6 +865,9 @@ const obterSolicitacaoDetalhada = async (id) => {
     data_necessidade: sol.data_necessidade,
 
     dataAprovacaoPL: dataAprovacaoValida,
+    // Informa se a data de aprovação precisou ser estimada por updated_at.
+    // O frontend só calcula risco quando existe a data real persistida.
+    dataAprovacaoInferida: !sol.data_aprovacao_pl && sol.status !== 'Pendente',
     prazoFinalizacao: sol.prazo_finalizacao_pl,
     criacaoPl: formatarDataBrasil(dataAprovacaoValida),
     dataFinalizacaoISO: sol.status === 'Concluído' && sol.updated_at ? sol.updated_at : null,
