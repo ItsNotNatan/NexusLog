@@ -590,14 +590,81 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
   };
 
   const verificaFiltroAvancado = (valorItem, valorFiltro) => {
-    if (!valorFiltro) return true; 
+    if (!valorFiltro) return true;
     const tagsArray = String(valorFiltro).split(',');
     return tagsArray.includes(String(valorItem));
   };
 
-  const quantidadePrecisamAprovar = useMemo(() => (
-    dadosTabela.filter((item) => estaProntaParaAprovacao(item, notasFiscaisNoEstoque)).length
-  ), [dadosTabela, notasFiscaisNoEstoque]);
+  // Índices por solicitação: os materiais são percorridos somente quando os
+  // dados mudam. Alterar os filtros consulta Sets, sem repetir .some() em cada tecla.
+  const indicesBuscaSolicitacoes = useMemo(() => {
+    const indices = new Map();
+
+    for (const solicitacao of dadosTabela) {
+      const wbs = new Set();
+      const sap = new Set();
+      const nf = new Set();
+
+      if (solicitacao.wbs !== undefined && solicitacao.wbs !== null) {
+        wbs.add(String(solicitacao.wbs));
+      }
+      if (solicitacao.nfCrossdocking !== undefined && solicitacao.nfCrossdocking !== null) {
+        nf.add(String(solicitacao.nfCrossdocking));
+      }
+
+      for (const item of solicitacao.itensRaw || []) {
+        const valorWbs = item.wbs_element || item.wbs;
+        const valorSap = item.desenho_sap_manual || item.desenho_sap;
+        const valorNf = item.nf_entrada || item.nfEntrada || item.nf;
+
+        if (valorWbs !== undefined && valorWbs !== null) wbs.add(String(valorWbs));
+        if (valorSap !== undefined && valorSap !== null) sap.add(String(valorSap));
+        if (valorNf !== undefined && valorNf !== null) nf.add(String(valorNf));
+      }
+
+      indices.set(String(solicitacao.idOriginal), { wbs, sap, nf });
+    }
+
+    return indices;
+  }, [dadosTabela]);
+
+  // Os filtros com múltiplas opções são convertidos em Sets uma única vez por alteração.
+  const filtrosIndexados = useMemo(() => ({
+    wbs: new Set(String(filtrosAvancados.wbs || '').split(',')),
+    sap: new Set(String(filtrosAvancados.sap || '').split(',')),
+    nf: new Set(String(filtrosAvancados.nf || '').split(',')),
+  }), [filtrosAvancados.wbs, filtrosAvancados.sap, filtrosAvancados.nf]);
+
+  const correspondeAoIndice = (indiceValores, valoresSelecionados) => {
+    if (!valoresSelecionados || valoresSelecionados.size === 0) return true;
+    if (!indiceValores) return false;
+
+    for (const valor of valoresSelecionados) {
+      if (indiceValores.has(valor)) return true;
+    }
+    return false;
+  };
+
+  // A prontidão é calculada uma vez por atualização dos dados e reaproveitada
+  // tanto no contador quanto no filtro "Somente precisam aprovar".
+  const prontidaoAprovacaoPorId = useMemo(() => {
+    const mapa = new Map();
+    for (const item of dadosTabela) {
+      mapa.set(
+        String(item.idOriginal),
+        estaProntaParaAprovacao(item, notasFiscaisNoEstoque)
+      );
+    }
+    return mapa;
+  }, [dadosTabela, notasFiscaisNoEstoque]);
+
+  const quantidadePrecisamAprovar = useMemo(() => {
+    let quantidade = 0;
+    for (const pronto of prontidaoAprovacaoPorId.values()) {
+      if (pronto) quantidade += 1;
+    }
+    return quantidade;
+  }, [prontidaoAprovacaoPorId]);
 
   const handleLimparFiltros = () => {
     setFiltrosAvancados({ tipo: '', id: '', solicitante: '', wbs: '', sap: '', nf: '', pl: '', filial: '', destino: '', statusExibicao: '' });
@@ -606,7 +673,7 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
   const dadosFiltrados = useMemo(() => {
     return dadosTabela.filter((item) => {
       if (estoqueAtual && estoqueAtual !== 'TODOS' && item.filial !== estoqueAtual) return false;
-      if (somentePrecisamAprovar && !estaProntaParaAprovacao(item, notasFiscaisNoEstoque)) return false;
+      if (somentePrecisamAprovar && prontidaoAprovacaoPorId.get(String(item.idOriginal)) !== true) return false;
 
       if (filtroStatus !== 'Todos') {
         if (filtroStatus === 'Pendente' && item.status !== 'Pendente') return false;
@@ -619,21 +686,18 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
       const tipoMapeado = filtroAtivo === "Transfer. WBS" ? "Transferencia WBS" : filtroAtivo === "Reintegração" ? "Reintegracao" : filtroAtivo;
       if (filtroAtivo !== "Todos" && item.tipo !== tipoMapeado && item.tipo !== filtroAtivo) return false;
 
-      if (filtrosAvancados.wbs) {
-        const batePrincipal = verificaFiltroAvancado(item.wbs, filtrosAvancados.wbs);
-        const bateItens = item.itensRaw?.some(it => verificaFiltroAvancado(it.wbs_element || it.wbs, filtrosAvancados.wbs));
-        if (!batePrincipal && !bateItens) return false;
+      const indiceBusca = indicesBuscaSolicitacoes.get(String(item.idOriginal));
+
+      if (filtrosAvancados.wbs && !correspondeAoIndice(indiceBusca?.wbs, filtrosIndexados.wbs)) {
+        return false;
       }
 
-      if (filtrosAvancados.sap) {
-        const bateItens = item.itensRaw?.some(it => verificaFiltroAvancado(it.desenho_sap_manual || it.desenho_sap, filtrosAvancados.sap));
-        if (!bateItens) return false;
+      if (filtrosAvancados.sap && !correspondeAoIndice(indiceBusca?.sap, filtrosIndexados.sap)) {
+        return false;
       }
 
-      if (filtrosAvancados.nf) {
-        const batePrincipal = verificaFiltroAvancado(item.nfCrossdocking, filtrosAvancados.nf);
-        const bateItens = item.itensRaw?.some(it => verificaFiltroAvancado(it.nf_entrada || it.nfEntrada || it.nf, filtrosAvancados.nf));
-        if (!batePrincipal && !bateItens) return false;
+      if (filtrosAvancados.nf && !correspondeAoIndice(indiceBusca?.nf, filtrosIndexados.nf)) {
+        return false;
       }
 
       if (!verificaFiltroAvancado(item.tipo, filtrosAvancados.tipo)) return false;
@@ -650,36 +714,36 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
       }
       return true;
     });
-  }, [dadosTabela, estoqueAtual, notasFiscaisNoEstoque, filtroStatus, somentePrecisamAprovar, filtroAtivo, filtrosAvancados, termoPesquisaFiltro]);
+  }, [dadosTabela, estoqueAtual, filtroStatus, somentePrecisamAprovar, filtroAtivo, filtrosAvancados, filtrosIndexados, indicesBuscaSolicitacoes, prontidaoAprovacaoPorId, termoPesquisaFiltro]);
 
   const dadosOrdenados = useMemo(() => {
     const { coluna, direcao } = ordenacao;
     if (!coluna) return dadosFiltrados;
 
-    const copia = [...dadosFiltrados];
-    copia.sort((a, b) => {
-      let valA = a[coluna] || '';
-      let valB = b[coluna] || '';
+    // Decorate-sort-undecorate: cada data/texto é preparado uma vez por linha,
+    // em vez de converter os mesmos valores em cada comparação do sort.
+    const colunaData = coluna === 'dataCriacaoISO' || coluna === 'dataEntrega' || coluna === 'dataNecessidadeOriginal';
+    const preparados = dadosFiltrados.map((item, indiceOriginal) => {
+      const valorBruto = item[coluna] || '';
+      let valorOrdenacao = valorBruto;
 
-      if (coluna === 'dataCriacaoISO' || coluna === 'dataEntrega') {
-        valA = new Date(valA).getTime() || 0;
-        valB = new Date(valB).getTime() || 0;
-      }
-      else if (coluna === 'dataNecessidadeOriginal') {
-        valA = a.dataNecessidadeOriginal ? new Date(a.dataNecessidadeOriginal).getTime() : 0;
-        valB = b.dataNecessidadeOriginal ? new Date(b.dataNecessidadeOriginal).getTime() : 0;
-      }
-      else if (typeof valA === 'string') {
-        valA = valA.toLowerCase();
-        valB = String(valB).toLowerCase();
+      if (colunaData) {
+        const timestamp = valorBruto ? new Date(valorBruto).getTime() : 0;
+        valorOrdenacao = Number.isFinite(timestamp) ? timestamp : 0;
+      } else if (typeof valorBruto === 'string') {
+        valorOrdenacao = valorBruto.toLowerCase();
       }
 
-      if (valA < valB) return direcao === 'asc' ? -1 : 1;
-      if (valA > valB) return direcao === 'asc' ? 1 : -1;
-      return 0;
+      return { item, valorOrdenacao, indiceOriginal };
     });
 
-    return copia;
+    preparados.sort((a, b) => {
+      if (a.valorOrdenacao < b.valorOrdenacao) return direcao === 'asc' ? -1 : 1;
+      if (a.valorOrdenacao > b.valorOrdenacao) return direcao === 'asc' ? 1 : -1;
+      return a.indiceOriginal - b.indiceOriginal;
+    });
+
+    return preparados.map((registro) => registro.item);
   }, [dadosFiltrados, ordenacao]);
 
   const kpis = useMemo(() => {
@@ -1114,7 +1178,11 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
                         style={{
                           backgroundColor: isRecusadoOuCancelado ? '#fef2f2' : '',
                           borderBottom: isRecusadoOuCancelado ? '1px solid #fecaca' : '1px solid #f1f5f9',
-                          transition: 'background-color 0.2s'
+                          transition: 'background-color 0.2s',
+                          // O navegador pode adiar pintura/layout de linhas fora da tela.
+                          // Mantém as linhas no DOM para preservar tabela, expansão e acessibilidade.
+                          contentVisibility: 'auto',
+                          containIntrinsicSize: 'auto 84px'
                         }}
                       >
                         <td className="col-chevron" onClick={() => toggleLinha(idUnico, linha.idOriginal)}>
