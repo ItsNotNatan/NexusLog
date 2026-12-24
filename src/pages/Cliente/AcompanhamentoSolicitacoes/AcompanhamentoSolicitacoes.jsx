@@ -90,6 +90,139 @@ const formatarDataSimples = (dataIso) => {
   }
 };
 
+// -----------------------------------------------------------------
+// MODELO DE RISCO DE PRAZO (CÁLCULO DIFERENCIAL)
+// Usa a janela real entre aprovação e prazo final registrada pelo servidor.
+// U(t) = 100 * (t / L)^2; U'(t) = 200 * t / L².
+// t e L são medidos em dias; a derivada fica em pontos de urgência por dia.
+// -----------------------------------------------------------------
+const MILISSEGUNDOS_POR_DIA = 24 * 60 * 60 * 1000;
+const NIVEL_URGENCIA_CRITICA = 80;
+
+const obterTimestampValido = (valor) => {
+  if (!valor) return null;
+  const timestamp = valor instanceof Date ? valor.getTime() : new Date(valor).getTime();
+  return Number.isFinite(timestamp) ? timestamp : null;
+};
+
+const formatarTempoCurto = (horas) => {
+  if (!Number.isFinite(horas) || horas < 0) return null;
+  const minutosTotais = Math.max(1, Math.round(horas * 60));
+  if (minutosTotais < 60) return `${minutosTotais} min`;
+
+  const dias = Math.floor(minutosTotais / 1440);
+  const horasRestantes = Math.floor((minutosTotais % 1440) / 60);
+  const minutosRestantes = minutosTotais % 60;
+
+  if (dias > 0) {
+    return minutosRestantes > 0
+      ? `${dias}d ${horasRestantes}h ${minutosRestantes}min`
+      : `${dias}d ${horasRestantes}h`;
+  }
+
+  return minutosRestantes > 0 ? `${horasRestantes}h ${minutosRestantes}min` : `${horasRestantes}h`;
+};
+
+const calcularRiscoPrazo = (solicitacao, agora = Date.now()) => {
+  const status = String(solicitacao?.status || '').trim();
+  if (status !== 'Em Separação' && status !== 'Em Andamento') return null;
+
+  // O servidor informa explicitamente se a data veio de updated_at (estimativa).
+  // Sem confirmação de uma data real, não exibimos um risco potencialmente enganoso.
+  if (solicitacao.dataAprovacaoInferida !== false) return null;
+
+  // Estes dois campos são gerados no servidor ao aprovar a solicitação.
+  // Sem ambos, não há base temporal suficiente para calcular o risco.
+  const inicio = obterTimestampValido(
+    solicitacao.dataAprovacaoPL || solicitacao.data_aprovacao_pl
+  );
+  const prazo = obterTimestampValido(
+    solicitacao.prazoFinalizacao || solicitacao.prazo_finalizacao_pl
+  );
+
+  if (inicio === null || prazo === null || prazo <= inicio) return null;
+
+  const duracaoDias = (prazo - inicio) / MILISSEGUNDOS_POR_DIA;
+  const tempoDecorridoDias = Math.max(0, (agora - inicio) / MILISSEGUNDOS_POR_DIA);
+  const prazoVencido = agora >= prazo;
+
+  const urgenciaBruta = 100 * Math.pow(tempoDecorridoDias / duracaoDias, 2);
+  const urgencia = Math.max(0, Math.min(100, urgenciaBruta));
+
+  // Derivada da função de urgência. Depois do prazo, a urgência fica saturada em 100.
+  const taxaCrescimento = prazoVencido
+    ? 0
+    : (200 * tempoDecorridoDias) / Math.pow(duracaoDias, 2);
+
+  let nivel;
+  let classe;
+  if (prazoVencido) {
+    nivel = 'Prazo vencido';
+    classe = 'atrasado';
+  } else if (urgencia >= NIVEL_URGENCIA_CRITICA) {
+    nivel = 'Crítico';
+    classe = 'critico';
+  } else if (urgencia >= 60) {
+    nivel = 'Alto';
+    classe = 'alto';
+  } else if (urgencia >= 40) {
+    nivel = 'Atenção';
+    classe = 'atencao';
+  } else {
+    nivel = 'Normal';
+    classe = 'normal';
+  }
+
+  // Aproximação linear local: Δt ≈ (80 - U) / U'(t).
+  // Só exibimos a previsão quando o risco já está alto, reduzindo extrapolações longas.
+  const horasAteCritico = !prazoVencido && urgencia >= 60 && urgencia < NIVEL_URGENCIA_CRITICA && taxaCrescimento > 0
+    ? ((NIVEL_URGENCIA_CRITICA - urgencia) / taxaCrescimento) * 24
+    : null;
+
+  return {
+    urgencia: Math.round(urgencia),
+    taxaCrescimento,
+    nivel,
+    classe,
+    prazoVencido,
+    horasAteCritico,
+    inicio,
+    prazo,
+  };
+};
+
+const renderIndicadorRisco = (risco) => {
+  if (!risco) return null;
+
+  const taxaFormatada = risco.taxaCrescimento.toLocaleString('pt-BR', {
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 1,
+  });
+  const previsaoFormatada = risco.horasAteCritico !== null
+    ? formatarTempoCurto(risco.horasAteCritico)
+    : null;
+  const prazoFormatado = new Date(risco.prazo).toLocaleString('pt-BR');
+  const titulo = [
+    `Urgência estimada: ${risco.urgencia}/100`,
+    `Crescimento instantâneo: +${taxaFormatada} pontos/dia (derivada)`,
+    `Prazo final registrado: ${prazoFormatado}`,
+    previsaoFormatada ? `Estimativa local para nível crítico: aproximadamente ${previsaoFormatada}` : null,
+    'A estimativa é baseada no prazo cadastrado e na taxa instantânea de crescimento.',
+  ].filter(Boolean).join('\n');
+
+  return (
+    <span
+      className={`indicador-risco-prazo risco-prazo-${risco.classe}`}
+      title={titulo}
+      aria-label={`${risco.nivel}, urgência ${risco.urgencia} de 100`}
+    >
+      <AlertCircle size={12} />
+      <span>{risco.nivel} · {risco.urgencia}/100</span>
+      {previsaoFormatada && <small>Crítico em ~{previsaoFormatada}</small>}
+    </span>
+  );
+};
+
 const obterDataNecessidade = (item) => {
   if (item.data_necessidade) return item.data_necessidade;
   if (item.dataNecessidade) return item.dataNecessidade;
@@ -135,6 +268,13 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
   const { estoqueAtual, carregandoInicial, filiaisGlobais } = useContext(AuthContext);
   const { showAlert, showConfirm, showLoading, closeAlert } = useAlert();
   const navigate = useNavigate();
+  const [agoraRisco, setAgoraRisco] = useState(() => Date.now());
+
+  // Atualiza somente o relógio local a cada minuto; não faz chamadas à API.
+  useEffect(() => {
+    const intervalo = setInterval(() => setAgoraRisco(Date.now()), 60_000);
+    return () => clearInterval(intervalo);
+  }, []);
 
   const obterNomeFilialDinamico = (codigo) => {
     if (!codigo) return 'N/D';
@@ -300,8 +440,11 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
           acaoTipo: acaoTipo,
           acaoValor: acaoValor,
           dataSolicitacao: item.dataSolicitacao || "-",
-          dataCriacaoISO: item.created_at || item.dataCriacaoISO || item.dataSolicitacao, 
+          dataCriacaoISO: item.created_at || item.dataCriacaoISO || item.dataSolicitacao,
           dataEntrega: item.dataEntrega || "-",
+          dataAprovacaoPL: item.dataAprovacaoPL || item.data_aprovacao_pl || null,
+          dataAprovacaoInferida: item.dataAprovacaoInferida === true ? true : item.dataAprovacaoInferida === false ? false : null,
+          prazoFinalizacao: item.prazoFinalizacao || item.prazo_finalizacao_pl || null,
           
           dataNecessidadeOriginal: necessidadeCrua,
           dataNecessidadeFormatada: formatarDataSimples(necessidadeCrua),
@@ -1025,6 +1168,24 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
           }
           return sol;
         }));
+        // A aprovação grava data_aprovacao_pl e prazo_finalizacao_pl no servidor.
+        // Busca esses valores oficiais para o indicador matemático aparecer imediatamente.
+        if (novoStatus === 'Em Separação') {
+          try {
+            const respostaPrazo = await apiFetch(`/solicitacoes/${encodeURIComponent(idSolicitacao)}/detalhes`);
+            if (respostaPrazo?.sucesso && respostaPrazo.dados) {
+              setDadosTabela(prev => prev.map(sol => sol.idOriginal === idSolicitacao ? {
+                ...sol,
+                dataAprovacaoPL: respostaPrazo.dados.dataAprovacaoPL || respostaPrazo.dados.data_aprovacao_pl || sol.dataAprovacaoPL,
+                dataAprovacaoInferida: respostaPrazo.dados.dataAprovacaoInferida === true ? true : respostaPrazo.dados.dataAprovacaoInferida === false ? false : sol.dataAprovacaoInferida,
+                prazoFinalizacao: respostaPrazo.dados.prazoFinalizacao || respostaPrazo.dados.prazo_finalizacao_pl || sol.prazoFinalizacao,
+              } : sol));
+            }
+          } catch (erroPrazo) {
+            console.warn('Não foi possível atualizar as datas para o cálculo de risco; a atualização normal da solicitação continuará.', erroPrazo);
+          }
+        }
+
         showAlert("Status Atualizado", `A solicitação foi atualizada para ${novoStatus} com sucesso!`, "success");
       } else {
         showAlert("Erro de Servidor", `Erro ao atualizar o status: ${dados.erro || 'Desconhecido'}`, "error");
@@ -1376,6 +1537,7 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
                   const corTextoFraco = isRecusadoOuCancelado ? "#ef4444" : "#64748b";
                   const corDestaque = isRecusadoOuCancelado ? "#dc2626" : "#2563eb";
                   const classeBadgeTipoAtual = isRecusadoOuCancelado ? "badge-tipo-vermelho" : obterClasseBadgeTipo(linha.tipo);
+                  const riscoPrazo = calcularRiscoPrazo(linha, agoraRisco);
 
                   return (
                     <React.Fragment key={idUnico}>
@@ -1523,37 +1685,40 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
                         </td>
 
                         <td>
-                          {perfil === "logistica" && !isOperador ? (
-                            linha.statusExibicao === 'Reintegrado' ? (
-                              <span className="badge-status status-concluido"><CheckCircle2 size={14} /> Resolvido</span>
-                            ) : linha.statusExibicao === 'Cancelado' && linha.tipo !== 'Cancelado' ? (
-                              <span className="badge-status status-cancelado"><AlertCircle size={14} /> Cancelamento Solicitado</span>
-                            ) : linha.status === 'Pendente' ? (
-                              <div style={{ display: 'flex', gap: '6px' }}>
-                                {statusBloqueado ? (
-                                  <div title={`Aguardando NF ${linha.nfCrossdocking || ''} dar entrada no estoque`} style={{ color: '#d97706', backgroundColor: '#fefce8', border: '1px solid #fde047', padding: '4px 10px', borderRadius: '999px', display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '0.75rem', fontWeight: '600' }}><AlertCircle size={14} /> Aguardando NF</div>
-                                ) : (
-                                  <button className="btn-aprovar-acao" style={{ backgroundColor: '#10b981', color: '#fff', border: 'none', borderRadius: '999px', padding: '4px 12px', fontSize: '0.75rem', fontWeight: '600', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '6px' }} onClick={(e) => { e.stopPropagation(); lidarComMudancaStatus(linha.idOriginal || linha.id, linha.statusDestinoAprovacao); }}>
-                                    <Check size={14} /> Aprovar
+                          <div className="status-com-risco">
+                            {perfil === "logistica" && !isOperador ? (
+                              linha.statusExibicao === 'Reintegrado' ? (
+                                <span className="badge-status status-concluido"><CheckCircle2 size={14} /> Resolvido</span>
+                              ) : linha.statusExibicao === 'Cancelado' && linha.tipo !== 'Cancelado' ? (
+                                <span className="badge-status status-cancelado"><AlertCircle size={14} /> Cancelamento Solicitado</span>
+                              ) : linha.status === 'Pendente' ? (
+                                <div style={{ display: 'flex', gap: '6px' }}>
+                                  {statusBloqueado ? (
+                                    <div title={`Aguardando NF ${linha.nfCrossdocking || ''} dar entrada no estoque`} style={{ color: '#d97706', backgroundColor: '#fefce8', border: '1px solid #fde047', padding: '4px 10px', borderRadius: '999px', display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '0.75rem', fontWeight: '600' }}><AlertCircle size={14} /> Aguardando NF</div>
+                                  ) : (
+                                    <button className="btn-aprovar-acao" style={{ backgroundColor: '#10b981', color: '#fff', border: 'none', borderRadius: '999px', padding: '4px 12px', fontSize: '0.75rem', fontWeight: '600', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '6px' }} onClick={(e) => { e.stopPropagation(); lidarComMudancaStatus(linha.idOriginal || linha.id, linha.statusDestinoAprovacao); }}>
+                                      <Check size={14} /> Aprovar
+                                    </button>
+                                  )}
+                                  
+                                  <button style={{ backgroundColor: '#ef4444', color: '#fff', border: 'none', borderRadius: '999px', padding: '4px 12px', fontSize: '0.75rem', fontWeight: '600', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '6px' }} onClick={(e) => { e.stopPropagation(); lidarComMudancaStatus(linha.idOriginal || linha.id, 'Recusado'); }}>
+                                    <X size={14} /> Recusar
                                   </button>
-                                )}
-                                
-                                <button style={{ backgroundColor: '#ef4444', color: '#fff', border: 'none', borderRadius: '999px', padding: '4px 12px', fontSize: '0.75rem', fontWeight: '600', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '6px' }} onClick={(e) => { e.stopPropagation(); lidarComMudancaStatus(linha.idOriginal || linha.id, 'Recusado'); }}>
-                                  <X size={14} /> Recusar
-                                </button>
-                              </div>
+                                </div>
+                              ) : (
+                                <select className="select-acao" value={linha.status} onChange={(e) => { e.stopPropagation(); lidarComMudancaStatus(linha.idOriginal || linha.id, e.target.value); }} style={{ padding: '4px 10px', border: '1px solid #bfdbfe', borderRadius: '999px', backgroundColor: '#eff6ff', fontSize: '0.75rem', color: '#2563eb', fontWeight: '600', outline: 'none', cursor: 'pointer' }}>
+                                  <option value="Pendente" disabled>Pendente</option>
+                                  <option value="Em Separação">Em Separação</option>
+                                  <option value="Concluído">Concluído</option>
+                                  <option value="Cancelado">Cancelado</option>
+                                  <option value="Recusado">Recusado</option>
+                                </select>
+                              )
                             ) : (
-                              <select className="select-acao" value={linha.status} onChange={(e) => { e.stopPropagation(); lidarComMudancaStatus(linha.idOriginal || linha.id, e.target.value); }} style={{ padding: '4px 10px', border: '1px solid #bfdbfe', borderRadius: '999px', backgroundColor: '#eff6ff', fontSize: '0.75rem', color: '#2563eb', fontWeight: '600', outline: 'none', cursor: 'pointer' }}>
-                                <option value="Pendente" disabled>Pendente</option>
-                                <option value="Em Separação">Em Separação</option>
-                                <option value="Concluído">Concluído</option>
-                                <option value="Cancelado">Cancelado</option>
-                                <option value="Recusado">Recusado</option>
-                              </select>
-                            )
-                          ) : (
-                            renderBadgeStatus(linha.statusExibicao)
-                          )}
+                              renderBadgeStatus(linha.statusExibicao)
+                            )}
+                            {renderIndicadorRisco(riscoPrazo)}
+                          </div>
                         </td>
                       </tr>
 
