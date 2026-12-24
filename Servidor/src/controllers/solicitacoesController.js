@@ -16,7 +16,7 @@ const listar = async (req, res) => {
     const cabecalho = req.query.cabecalho === 'true';
 
     const { dados, total } = await service.listarSolicitacoes(page, limit, busca, tipo, filial, status, resumido, cabecalho);
-    
+
     res.status(200).json({ sucesso: true, dados, total });
   } catch (error) {
     console.error('[Erro ao listar solicitações]:', error);
@@ -28,7 +28,7 @@ const obterDetalhes = async (req, res) => {
   try {
     const { id } = req.params;
     const dados = await service.obterSolicitacaoDetalhada(id);
-    
+
     if (!dados) {
       return res.status(404).json({ sucesso: false, erro: 'Solicitação não encontrada.' });
     }
@@ -43,9 +43,9 @@ const obterDetalhes = async (req, res) => {
 const listarParaSAP = async (req, res) => {
   try {
     const db = require('../db');
-    
+
     const filtro = `(status = 'Concluído' || status = 'Em Separação') && (tipo = 'Material' || tipo = 'Crossdocking') && pl != '-' && pl != '—' && pl != ''`;
-    
+
     const resultado = await db.listar('solicitacoes', {
       filter: filtro,
       sort: '-updated_at',
@@ -54,20 +54,20 @@ const listarParaSAP = async (req, res) => {
 
     const ids = resultado.map(r => r.id);
     const itens = ids.length > 0 ? await db.listarPorIds('solicitacoes_itens', 'solicitacao_id', ids) : [];
-    
+
     const idsEstoque = [...new Set(itens.map(i => i.estoque_id).filter(Boolean))];
     const estoqueCru = idsEstoque.length > 0 ? await db.listarPorIds('estoque', 'id', idsEstoque) : [];
-    
+
     const mapaEstoque = {};
     for (const e of estoqueCru) mapaEstoque[e.id] = e;
 
     const mapaItens = {};
     for (const it of itens) {
       const fisico = mapaEstoque[it.estoque_id] || {};
-      
+
       it.fabricante_enriquecido = it.fabricante || it.fabricante_manual || fisico.fabricante || '-';
       it.valor_unitario_enriquecido = it.valor_unitario_manual || it.valor_unitario || it.poNetPrice || fisico.valor_unitario || 0;
-      
+
       (mapaItens[it.solicitacao_id] = mapaItens[it.solicitacao_id] || []).push(it);
     }
 
@@ -90,35 +90,114 @@ const listarParaSAP = async (req, res) => {
   }
 };
 
-const criarResposta = (res, promessaID) => {
-  promessaID
+// Centraliza a resposta dos endpoints de criação.
+// Erros de regra de negócio preparados pelo service (ex.: saldo insuficiente)
+// preservam o status HTTP, o código e a mensagem pública. Erros inesperados
+// continuam sendo tratados como falhas internas (HTTP 500).
+const criarResposta = (res, executarSolicitacao) => {
+  return Promise.resolve()
+    .then(executarSolicitacao)
     .then(resultado => {
+      if (res.headersSent) return;
+
       console.log(`✅ [SUCESSO] Operação concluída. UUID: ${resultado.id} | PS: ${resultado.ps}\n`);
-      res.status(201).json({ sucesso: true, id: resultado.id, ps: resultado.ps });
+
+      return res.status(201).json({
+        sucesso: true,
+        id: resultado.id,
+        ps: resultado.ps
+      });
     })
     .catch(error => {
-      console.log("\n❌ [FALHA CRÍTICA] Erro no momento de salvar no banco:");
-      console.error(error); 
-      res.status(500).json({ sucesso: false, erro: 'Falha ao processar solicitação.' });
+      const statusOriginal = Number(error?.statusCode);
+
+      // Só expõe mensagens preparadas explicitamente pelo service.
+      const erroDeRegra =
+        Number.isInteger(statusOriginal) &&
+        statusOriginal >= 400 &&
+        statusOriginal < 500 &&
+        Boolean(error?.code) &&
+        Boolean(error?.publicMessage);
+
+      if (erroDeRegra) {
+        const mensagem = String(error.publicMessage);
+
+        console.warn(`[REGRA DE NEGÓCIO] ${error.code}: ${mensagem}`);
+
+        if (res.headersSent) return;
+
+        return res.status(statusOriginal).json({
+          sucesso: false,
+          code: error.code,
+          mensagem,
+          erro: mensagem
+        });
+      }
+
+      console.error('[FALHA INTERNA] Erro ao processar solicitação:', error);
+
+      if (res.headersSent) return;
+
+      return res.status(500).json({
+        sucesso: false,
+        code: 'ERRO_INTERNO',
+        mensagem: 'Falha ao processar solicitação. Tente novamente.',
+        erro: 'Falha ao processar solicitação. Tente novamente.'
+      });
     });
 };
 
-const criarMaterial = (req, res) => criarResposta(res, service.criarMaterial(req.body.solicitante, req.body.itens, req.body.anexos));
-const criarTransferencia = (req, res) => criarResposta(res, service.criarTransferencia(req.body.solicitante, req.body.itens, req.body.anexos));
-const criarEntrada = (req, res) => criarResposta(res, service.criarEntrada(req.body.solicitante, req.body.itens, req.body.anexos));
-const criarCrossdocking = (req, res) => criarResposta(res, service.criarCrossdocking(req.body.solicitante, req.body.itens, req.body.anexos));
-const criarNotaFiscal = (req, res) => criarResposta(res, service.criarNotaFiscal(req.body.solicitante, req.body.anexos));
-const criarReintegracao = (req, res) => criarResposta(res, service.criarReintegracao(req.body.solicitante, req.body.itens, req.body.anexos));
-const cancelarPL = (req, res) => criarResposta(res, service.cancelarPL(req.body.solicitante, req.body.anexos));
-const criarRobotica = (req, res) => criarResposta(res, service.criarRobotica(req.body.solicitante, req.body.itens, req.body.anexos));
-const criarGeneralStock = (req, res) => criarResposta(res, service.criarGeneralStock(req.body.solicitante, req.body.itens, req.body.anexos));
+const criarMaterial = (req, res) =>
+  criarResposta(res, () =>
+    service.criarMaterial(req.body.solicitante, req.body.itens, req.body.anexos)
+  );
+
+const criarTransferencia = (req, res) =>
+  criarResposta(res, () =>
+    service.criarTransferencia(req.body.solicitante, req.body.itens, req.body.anexos)
+  );
+
+const criarEntrada = (req, res) =>
+  criarResposta(res, () =>
+    service.criarEntrada(req.body.solicitante, req.body.itens, req.body.anexos)
+  );
+
+const criarCrossdocking = (req, res) =>
+  criarResposta(res, () =>
+    service.criarCrossdocking(req.body.solicitante, req.body.itens, req.body.anexos)
+  );
+
+const criarNotaFiscal = (req, res) =>
+  criarResposta(res, () =>
+    service.criarNotaFiscal(req.body.solicitante, req.body.anexos)
+  );
+
+const criarReintegracao = (req, res) =>
+  criarResposta(res, () =>
+    service.criarReintegracao(req.body.solicitante, req.body.itens, req.body.anexos)
+  );
+
+const cancelarPL = (req, res) =>
+  criarResposta(res, () =>
+    service.cancelarPL(req.body.solicitante, req.body.anexos)
+  );
+
+const criarRobotica = (req, res) =>
+  criarResposta(res, () =>
+    service.criarRobotica(req.body.solicitante, req.body.itens, req.body.anexos)
+  );
+
+const criarGeneralStock = (req, res) =>
+  criarResposta(res, () =>
+    service.criarGeneralStock(req.body.solicitante, req.body.itens, req.body.anexos)
+  );
 
 const atualizarStatus = async (req, res) => {
   const { id } = req.params;
-  const { status, motivo_recusa, pl } = req.body; 
+  const { status, motivo_recusa, pl } = req.body;
 
   try {
-    await service.atualizarStatus(id, status, motivo_recusa, pl); 
+    await service.atualizarStatus(id, status, motivo_recusa, pl);
     res.status(200).json({ sucesso: true, mensagem: `Status updated para ${status}` });
   } catch (error) {
     console.error(`[Erro ao atualizar status da PS ${id}]:`, error);
@@ -215,7 +294,7 @@ const listarDemandasPorEstoque = async (req, res) => {
       status: item.solicitacoes.status,
       pl: item.solicitacoes.pl || '-',
       criacaoPl: new Date(item.solicitacoes.created_at).toLocaleDateString('pt-BR'),
-      dataEntrega: item.solicitacoes.data_entrega ? new Date(item.solicitacoes.data_entrega).toLocaleDateString('pt-BR', {timeZone: 'UTC'}) : 'não definido',
+      dataEntrega: item.solicitacoes.data_entrega ? new Date(item.solicitacoes.data_entrega).toLocaleDateString('pt-BR', { timeZone: 'UTC' }) : 'não definido',
       tipo: item.solicitacoes.tipo,
       qtdMovimentada: item.quantidade_solicitada || 0,
       unidadeMedida: item.unidade_medida_manual || 'Un',
@@ -236,7 +315,7 @@ const listarDemandasPorEstoque = async (req, res) => {
       const nomeCampo = dicionarioCampos[ed.campo_alterado] || ed.campo_alterado.toUpperCase();
       dadosFormatados.push({
         idOriginal: ed.id,
-        id: `ED-${ed.id.substring(0,5).toUpperCase()}`,
+        id: `ED-${ed.id.substring(0, 5).toUpperCase()}`,
         solicitante: ed.usuario,
         wbs: '-',
         status: 'Concluído',
