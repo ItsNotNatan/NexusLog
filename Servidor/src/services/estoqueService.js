@@ -821,6 +821,31 @@ const atualizarItemEstoque = async (id, dadosAtualizados) =>
   const usuarioEditor = dadosAtualizados.usuario_editor || 'Sistema';
   delete dadosAtualizados.usuario_editor;
 
+  // O saldo fisico do estoque deve ser sempre um inteiro nao negativo.
+  // Valida aqui tambem para impedir gravacoes invalidas feitas diretamente pela API.
+  if (Object.prototype.hasOwnProperty.call(dadosAtualizados, 'quantidade_disponivel')) {
+    const quantidadeRecebida = dadosAtualizados.quantidade_disponivel;
+    const quantidadeTexto = typeof quantidadeRecebida === 'string'
+      ? quantidadeRecebida
+      : null;
+    const quantidadeValida = typeof quantidadeRecebida === 'number'
+      ? Number.isSafeInteger(quantidadeRecebida)
+      : typeof quantidadeRecebida === 'string'
+        && /^\d+$/.test(quantidadeTexto)
+        && Number.isSafeInteger(Number(quantidadeTexto));
+
+    if (!quantidadeValida || Number(quantidadeRecebida) < 0) {
+      const erro = new Error(
+        'Quantidade disponível inválida. Informe somente um número inteiro não negativo.'
+      );
+      erro.statusCode = 400;
+      erro.code = 'QUANTIDADE_INVALIDA';
+      throw erro;
+    }
+
+    dadosAtualizados.quantidade_disponivel = Number(quantidadeRecebida);
+  }
+
   const itemAntigo = await db.porId('estoque', id);
   if (!itemAntigo) throw new Error('Item de estoque nao encontrado.');
 
