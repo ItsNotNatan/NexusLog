@@ -195,27 +195,41 @@ export default function VisaoGeralEstoque({ perfil }) {
   };
 
   const startEditing = (id, field, value, type) => {
-    if (!podeEditar) return; 
-    
+    if (!podeEditar) return;
+
     setEditCell({ id, field });
-    let valFormatado = value || "";
-    if (type === 'date' && valFormatado && valFormatado.includes('T')) {
-      valFormatado = valFormatado.split('T')[0];
+    let valFormatado = value ?? "";
+    if (type === 'date' && valFormatado && String(valFormatado).includes('T')) {
+      valFormatado = String(valFormatado).split('T')[0];
     }
-    setEditValue(valFormatado);
+    setEditValue(String(valFormatado));
   };
 
   const saveEditing = async (id, field, originalValue) => {
-    if (String(editValue) !== String(originalValue || '')) {
+    if (String(editValue) !== String(originalValue ?? '')) {
       let valorFinal = editValue;
-      if (field === 'quantidade_disponivel' || field === 'valor_unitario') {
-        if (field === 'valor_unitario' && typeof editValue === 'string') {
-           let v = editValue.replace(/[^\d.,-]/g, '');
-           if (v.includes('.') && v.includes(',')) v = v.replace(/\./g, '').replace(',', '.');
-           else if (v.includes(',')) v = v.replace(',', '.');
-           valorFinal = parseFloat(v) || 0;
+
+      if (field === 'quantidade_disponivel') {
+        const textoQuantidade = String(editValue).trim();
+        const quantidade = Number(textoQuantidade);
+        if (!/^\d+$/.test(textoQuantidade) || !Number.isSafeInteger(quantidade)) {
+          showAlert(
+            "Quantidade inválida",
+            "Informe somente números inteiros, sem letras, pontos, vírgulas ou símbolos.",
+            "error"
+          );
+          setEditCell({ id: null, field: null });
+          return;
+        }
+        valorFinal = quantidade;
+      } else if (field === 'valor_unitario') {
+        if (typeof editValue === 'string') {
+          let v = editValue.replace(/[^\d.,-]/g, '');
+          if (v.includes('.') && v.includes(',')) v = v.replace(/\./g, '').replace(',', '.');
+          else if (v.includes(',')) v = v.replace(',', '.');
+          valorFinal = parseFloat(v) || 0;
         } else {
-           valorFinal = editValue ? Number(editValue) : 0;
+          valorFinal = editValue ? Number(editValue) : 0;
         }
       }
 
@@ -233,7 +247,11 @@ export default function VisaoGeralEstoque({ perfil }) {
         if (resposta.sucesso) {
           showAlert("Sucesso!", "A informação foi atualizada no sistema.", "success");
         } else {
-          showAlert("Erro", "Falha ao atualizar o campo no servidor.", "error");
+          showAlert(
+            "Erro",
+            resposta.erro || "Falha ao atualizar o campo no servidor.",
+            "error"
+          );
         }
       } catch (error) {
         showAlert("Erro de Conexão", "Não foi possível ligar ao servidor.", "error");
@@ -264,9 +282,21 @@ export default function VisaoGeralEstoque({ perfil }) {
       return (
         <input
           autoFocus
-          type={type}
+          type={field === 'quantidade_disponivel' ? 'text' : type}
+          inputMode={field === 'quantidade_disponivel' ? 'numeric' : undefined}
+          pattern={field === 'quantidade_disponivel' ? '[0-9]*' : undefined}
           value={editValue}
-          onChange={(e) => setEditValue(e.target.value)}
+          onFocus={(e) => {
+            if (field === 'quantidade_disponivel') e.target.select();
+          }}
+          onChange={(e) => {
+            const novoValor = e.target.value;
+            if (field === 'quantidade_disponivel') {
+              if (/^\d*$/.test(novoValor)) setEditValue(novoValor);
+              return;
+            }
+            setEditValue(novoValor);
+          }}
           onBlur={() => saveEditing(item.id, field, val)}
           onKeyDown={(e) => handleKeyDown(e, item.id, field, val)}
           onClick={(e) => {
