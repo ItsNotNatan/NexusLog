@@ -813,6 +813,179 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
     };
   }, [dadosOrdenados, paginaAtual, itensPorPagina]);
 
+  // -----------------------------------------------------------------
+  // VIRTUALIZAÇÃO COM ALTURAS VARIÁVEIS
+  // Mantém no DOM somente as linhas próximas à área visível da página.
+  // A altura de cada grupo inclui a linha principal e os detalhes expandidos.
+  // -----------------------------------------------------------------
+  const tabelaVirtualRef = useRef(null);
+  const refsLinhasVirtuais = useRef(new Map());
+  const alturasLinhasVirtuais = useRef(new Map());
+  const janelaVirtualRef = useRef({ inicio: 0, fim: 20 });
+  const [revisaoAlturasVirtuais, setRevisaoAlturasVirtuais] = useState(0);
+  const [janelaVirtual, setJanelaVirtual] = useState({ inicio: 0, fim: 20 });
+
+  const assinaturaPaginaVirtual = useMemo(
+    () => dadosPaginados.map((linha, index) => `${linha.idOriginal ?? linha.id ?? 'sem-id'}-${index}`).join('|'),
+    [dadosPaginados]
+  );
+
+  useEffect(() => {
+    alturasLinhasVirtuais.current.clear();
+    const janelaInicial = { inicio: 0, fim: Math.min(20, dadosPaginados.length) };
+    janelaVirtualRef.current = janelaInicial;
+    setJanelaVirtual(janelaInicial);
+    setRevisaoAlturasVirtuais((valor) => valor + 1);
+  }, [assinaturaPaginaVirtual, dadosPaginados.length]);
+
+  const medirGrupoVirtual = useCallback((chave) => {
+    const linhaPrincipal = refsLinhasVirtuais.current.get(chave);
+    if (!linhaPrincipal) return;
+
+    let altura = linhaPrincipal.getBoundingClientRect().height;
+    const proximaLinha = linhaPrincipal.nextElementSibling;
+    if (proximaLinha?.dataset?.virtualExpanded === 'true') {
+      altura += proximaLinha.getBoundingClientRect().height;
+    }
+
+    if (!Number.isFinite(altura) || altura <= 0) return;
+    const anterior = alturasLinhasVirtuais.current.get(chave);
+    if (anterior === undefined || Math.abs(anterior - altura) > 1) {
+      alturasLinhasVirtuais.current.set(chave, altura);
+      setRevisaoAlturasVirtuais((valor) => valor + 1);
+    }
+  }, []);
+
+  const prefixosVirtuais = useMemo(() => {
+    const total = dadosPaginados.length;
+    const alturaPadrao = 88;
+    const alturaExpandidaPadrao = 520;
+    const prefixos = new Array(total + 1);
+    prefixos[0] = 0;
+
+    for (let indice = 0; indice < total; indice++) {
+      const linha = dadosPaginados[indice];
+      const chave = `${linha.idOriginal}-${indice}`;
+      const alturaMedida = alturasLinhasVirtuais.current.get(chave);
+      const estaExpandida = linhaExpandida === chave;
+      const alturaEstimada = estaExpandida ? alturaExpandidaPadrao : alturaPadrao;
+      prefixos[indice + 1] = prefixos[indice] + (alturaMedida || alturaEstimada);
+    }
+    return prefixos;
+  }, [dadosPaginados, linhaExpandida, revisaoAlturasVirtuais]);
+
+  const calcularFaixaVirtual = useCallback((alturaViewport, topoCorpoViewport) => {
+    const total = dadosPaginados.length;
+    if (total === 0) return { inicio: 0, fim: 0 };
+
+    const alturaTotal = prefixosVirtuais[total];
+    // getBoundingClientRect já considera rolagem da página e de contêineres internos.
+    const deslocamentoLocal = -topoCorpoViewport;
+    const overscan = Math.max(500, alturaViewport * 0.75);
+    const inicioVisivel = deslocamentoLocal - overscan;
+    const fimVisivel = deslocamentoLocal + alturaViewport + overscan;
+
+    // A tabela está inteiramente fora da janela de visualização.
+    if (fimVisivel <= 0) return { inicio: 0, fim: 0 };
+    if (inicioVisivel >= alturaTotal) return { inicio: total, fim: total };
+
+    const localizarIndice = (deslocamento) => {
+      let esquerda = 0;
+      let direita = total;
+      while (esquerda < direita) {
+        const meio = Math.floor((esquerda + direita) / 2);
+        if (prefixosVirtuais[meio + 1] <= deslocamento) esquerda = meio + 1;
+        else direita = meio;
+      }
+      return esquerda;
+    };
+
+    const inicio = Math.min(total, localizarIndice(Math.max(0, inicioVisivel)));
+    const fim = Math.max(
+      inicio,
+      Math.min(total, localizarIndice(Math.max(0, fimVisivel)) + 1)
+    );
+    return { inicio, fim };
+  }, [dadosPaginados.length, prefixosVirtuais]);
+
+  useEffect(() => {
+    let frame = 0;
+
+    const atualizarJanela = () => {
+      if (frame) return;
+      frame = window.requestAnimationFrame(() => {
+        frame = 0;
+        const tabela = tabelaVirtualRef.current;
+        if (!tabela) return;
+
+        const retanguloTabela = tabela.getBoundingClientRect();
+        const alturaCabecalho = tabela.tHead?.getBoundingClientRect().height || 0;
+        const topoCorpoViewport = retanguloTabela.top + alturaCabecalho;
+        const faixa = calcularFaixaVirtual(window.innerHeight || 800, topoCorpoViewport);
+        const anterior = janelaVirtualRef.current;
+
+        // Não força uma renderização em cada pixel de rolagem. Só atualiza
+        // quando a janela de linhas efetivamente muda.
+        if (faixa.inicio !== anterior.inicio || faixa.fim !== anterior.fim) {
+          janelaVirtualRef.current = faixa;
+          setJanelaVirtual(faixa);
+        }
+      });
+    };
+
+    atualizarJanela();
+    // Captura também a rolagem de possíveis contêineres internos do layout.
+    window.addEventListener('scroll', atualizarJanela, { passive: true, capture: true });
+    window.addEventListener('resize', atualizarJanela);
+
+    return () => {
+      window.removeEventListener('scroll', atualizarJanela, true);
+      window.removeEventListener('resize', atualizarJanela);
+      if (frame) window.cancelAnimationFrame(frame);
+    };
+  }, [calcularFaixaVirtual, assinaturaPaginaVirtual]);
+
+  const calculoVirtual = useMemo(() => {
+    const total = dadosPaginados.length;
+    const inicio = Math.max(0, Math.min(total, janelaVirtual.inicio));
+    const fim = Math.max(inicio, Math.min(total, janelaVirtual.fim));
+    return {
+      inicio,
+      fim,
+      alturaSuperior: prefixosVirtuais[inicio] || 0,
+      alturaInferior: Math.max(0, prefixosVirtuais[total] - (prefixosVirtuais[fim] || 0)),
+    };
+  }, [dadosPaginados.length, janelaVirtual, prefixosVirtuais]);
+
+  const dadosVirtuais = useMemo(
+    () => dadosPaginados.slice(calculoVirtual.inicio, calculoVirtual.fim),
+    [dadosPaginados, calculoVirtual.inicio, calculoVirtual.fim]
+  );
+
+  useEffect(() => {
+    if (typeof ResizeObserver === 'undefined') return undefined;
+
+    const observador = new ResizeObserver((entradas) => {
+      const chaves = new Set();
+      for (const entrada of entradas) {
+        const chave = entrada.target?.dataset?.virtualKey;
+        if (chave) chaves.add(chave);
+      }
+      chaves.forEach(medirGrupoVirtual);
+    });
+
+    refsLinhasVirtuais.current.forEach((linhaPrincipal, chave) => {
+      observador.observe(linhaPrincipal);
+      const linhaExpandidaElemento = linhaPrincipal.nextElementSibling;
+      if (linhaExpandidaElemento?.dataset?.virtualExpanded === 'true') {
+        observador.observe(linhaExpandidaElemento);
+      }
+      medirGrupoVirtual(chave);
+    });
+
+    return () => observador.disconnect();
+  }, [dadosVirtuais, linhaExpandida, medirGrupoVirtual]);
+
   const lidarComMudancaStatus = async (idSolicitacao, novoStatus) => {
     const confirmar = await showConfirm("Alterar Status", `Tem certeza que deseja mudar o status para "${novoStatus}"?`, "warning", "Sim, Mudar");
     if (!confirmar) return;
@@ -1131,7 +1304,7 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
         </div>
 
         <ScrollDuplo larguraConteudo="1250px">
-          <table className="tabela-solicitacoes" style={{ width: '100%', minWidth: '1250px' }}>
+          <table ref={tabelaVirtualRef} className="tabela-solicitacoes" style={{ width: '100%', minWidth: '1250px' }}>
             <thead>
               <tr>
                 <th className="col-chevron"></th>
@@ -1174,7 +1347,16 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
               ) : dadosPaginados.length === 0 ? (
                 <tr><td colSpan="9" style={{ padding: "40px", textAlign: "center", color: "#94a3b8" }}>Nenhuma solicitação encontrada.</td></tr>
               ) : (
-                dadosPaginados.map((linha, index) => {
+                <>
+                  {calculoVirtual.alturaSuperior > 0 && (
+                    <tr aria-hidden="true" className="linha-virtual-espacadora">
+                      <td colSpan={9} style={{ padding: 0, border: 0, height: calculoVirtual.alturaSuperior, lineHeight: 0 }}>
+                        <div style={{ height: calculoVirtual.alturaSuperior }} />
+                      </td>
+                    </tr>
+                  )}
+                  {dadosVirtuais.map((linha, indiceVisivel) => {
+                  const index = calculoVirtual.inicio + indiceVisivel;
                   const idUnico = `${linha.idOriginal}-${index}`;
                   const isExpandida = linhaExpandida === idUnico;
                   const isCrossdocking = linha.tipo === 'Crossdocking';
@@ -1198,15 +1380,17 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
                   return (
                     <React.Fragment key={idUnico}>
                       <tr
+                        ref={(elemento) => {
+                          if (elemento) refsLinhasVirtuais.current.set(idUnico, elemento);
+                          else refsLinhasVirtuais.current.delete(idUnico);
+                        }}
+                        data-virtual-key={idUnico}
+                        data-virtual-main="true"
                         className={isExpandida ? "tr-expandida" : ""}
                         style={{
                           backgroundColor: isRecusadoOuCancelado ? '#fef2f2' : '',
                           borderBottom: isRecusadoOuCancelado ? '1px solid #fecaca' : '1px solid #f1f5f9',
-                          transition: 'background-color 0.2s',
-                          // O navegador pode adiar pintura/layout de linhas fora da tela.
-                          // Mantém as linhas no DOM para preservar tabela, expansão e acessibilidade.
-                          contentVisibility: 'auto',
-                          containIntrinsicSize: 'auto 84px'
+                          transition: 'background-color 0.2s'
                         }}
                       >
                         <td className="col-chevron" onClick={() => toggleLinha(idUnico, linha.idOriginal)}>
@@ -1374,7 +1558,7 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
                       </tr>
 
                       {isExpandida && linha.detalhesCompletos && (
-                        <tr>
+                        <tr data-virtual-key={idUnico} data-virtual-expanded="true">
                           <td colSpan="9" className="td-expandida" style={{ padding: 0 }}>
                             
                             {linha.tipo === 'Crossdocking' && (
@@ -1454,7 +1638,15 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
                       )}
                     </React.Fragment>
                   );
-                })
+                  })}
+                  {calculoVirtual.alturaInferior > 0 && (
+                    <tr aria-hidden="true" className="linha-virtual-espacadora">
+                      <td colSpan={9} style={{ padding: 0, border: 0, height: calculoVirtual.alturaInferior, lineHeight: 0 }}>
+                        <div style={{ height: calculoVirtual.alturaInferior }} />
+                      </td>
+                    </tr>
+                  )}
+                </>
               )}
             </tbody>
           </table>
