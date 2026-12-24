@@ -2,7 +2,7 @@
 // ARQUIVO: src/pages/Cliente/AcompanhamentoSolicitacoes/AcompanhamentoSolicitacoes.jsx
 // DESCRIÇÃO: Tabela principal com Data de Necessidade apenas para o tipo "Material"
 // =================================================================
-import React, { useState, useEffect, useContext, useMemo, useRef } from "react";
+import React, { useState, useEffect, useContext, useMemo, useRef, useCallback } from "react";
 import { useNavigate } from "react-router-dom";
 import "./AcompanhamentoSolicitacoes.css";
 import {
@@ -129,19 +129,6 @@ const obterValorSeguroTexto = (valItem, valEstoque) => {
   if (validar(valItem)) return valItem;
   if (validar(valEstoque)) return valEstoque;
   return '-';
-};
-
-// Retorna true somente quando a solicitação realmente possui uma ação de aprovação disponível.
-// Crossdocking permanece fora do filtro enquanto a NF ainda não consta no estoque.
-const estaProntaParaAprovacao = (solicitacao, notasFiscaisNoEstoque = new Set()) => {
-  if (solicitacao.status !== 'Pendente') return false;
-  if (solicitacao.statusExibicao === 'Reintegrado') return false;
-  if (solicitacao.statusExibicao === 'Cancelado' && solicitacao.tipo !== 'Cancelado') return false;
-
-  if (solicitacao.tipo !== 'Crossdocking' || !solicitacao.nfCrossdocking) return true;
-
-  const nfProcurada = String(solicitacao.nfCrossdocking).trim();
-  return notasFiscaisNoEstoque.has(nfProcurada);
 };
 
 export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
@@ -589,162 +576,181 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
     });
   };
 
-  const verificaFiltroAvancado = (valorItem, valorFiltro) => {
-    if (!valorFiltro) return true;
-    const tagsArray = String(valorFiltro).split(',');
-    return tagsArray.includes(String(valorItem));
-  };
+  // O filtro e a ordenação podem exigir várias passagens pelos registros e materiais.
+  // Essa parte é executada em um Web Worker para não bloquear a thread da interface.
+  const registrosParaWorker = useMemo(() => dadosTabela.map((item, indice) => ({
+    indice,
+    filial: item.filial,
+    status: item.status,
+    statusExibicao: item.statusExibicao,
+    tipo: item.tipo,
+    id: item.id,
+    solicitante: item.solicitante,
+    pl: item.pl,
+    destino: item.destino,
+    textoBuscavel: item.textoBuscavel,
+    wbs: item.wbs,
+    nfCrossdocking: item.nfCrossdocking,
+    dataCriacaoISO: item.dataCriacaoISO,
+    dataEntrega: item.dataEntrega,
+    dataNecessidadeOriginal: item.dataNecessidadeOriginal,
+    itensRaw: (item.itensRaw || []).map((material) => ({
+      wbs: material.wbs_element || material.wbs,
+      sap: material.desenho_sap_manual || material.desenho_sap,
+      nf: material.nf_entrada || material.nfEntrada || material.nf,
+    })),
+  })), [dadosTabela]);
 
-  // Índices por solicitação: os materiais são percorridos somente quando os
-  // dados mudam. Alterar os filtros consulta Sets, sem repetir .some() em cada tecla.
-  const indicesBuscaSolicitacoes = useMemo(() => {
-    const indices = new Map();
+  const filtrosWorker = useMemo(() => ({
+    filial: estoqueAtual && estoqueAtual !== 'TODOS' ? String(estoqueAtual) : '',
+    somentePrecisamAprovar,
+    filtroStatus,
+    filtroAtivo,
+    filtrosAvancados: {
+      tipo: filtrosAvancados.tipo,
+      id: filtrosAvancados.id,
+      solicitante: filtrosAvancados.solicitante,
+      wbs: filtrosAvancados.wbs,
+      sap: filtrosAvancados.sap,
+      nf: filtrosAvancados.nf,
+      pl: filtrosAvancados.pl,
+      filial: filtrosAvancados.filial,
+      destino: filtrosAvancados.destino,
+      statusExibicao: filtrosAvancados.statusExibicao,
+    },
+    termoPesquisa: termoPesquisaFiltro,
+  }), [
+    estoqueAtual,
+    somentePrecisamAprovar,
+    filtroStatus,
+    filtroAtivo,
+    filtrosAvancados,
+    termoPesquisaFiltro,
+  ]);
 
-    for (const solicitacao of dadosTabela) {
-      const wbs = new Set();
-      const sap = new Set();
-      const nf = new Set();
+  const workerRef = useRef(null);
+  const workerProntoRef = useRef(false);
+  const versaoDadosWorkerRef = useRef(0);
+  const contadorRequisicaoWorkerRef = useRef(0);
+  const requisicaoAtualWorkerRef = useRef(0);
+  const configuracaoWorkerAtualRef = useRef({ filtros: filtrosWorker, ordenacao });
+  const [workerInicializado, setWorkerInicializado] = useState(false);
+  const [processandoWorker, setProcessandoWorker] = useState(false);
+  const [resultadoWorker, setResultadoWorker] = useState(null);
+  const [quantidadePrecisamAprovar, setQuantidadePrecisamAprovar] = useState(0);
 
-      if (solicitacao.wbs !== undefined && solicitacao.wbs !== null) {
-        wbs.add(String(solicitacao.wbs));
-      }
-      if (solicitacao.nfCrossdocking !== undefined && solicitacao.nfCrossdocking !== null) {
-        nf.add(String(solicitacao.nfCrossdocking));
-      }
+  // Atualiza a configuração pendente mesmo durante uma atualização do conjunto de dados.
+  configuracaoWorkerAtualRef.current = { filtros: filtrosWorker, ordenacao };
 
-      for (const item of solicitacao.itensRaw || []) {
-        const valorWbs = item.wbs_element || item.wbs;
-        const valorSap = item.desenho_sap_manual || item.desenho_sap;
-        const valorNf = item.nf_entrada || item.nfEntrada || item.nf;
+  const solicitarProcessamentoWorker = useCallback((filtros, criterioOrdenacao) => {
+    configuracaoWorkerAtualRef.current = { filtros, ordenacao: criterioOrdenacao };
 
-        if (valorWbs !== undefined && valorWbs !== null) wbs.add(String(valorWbs));
-        if (valorSap !== undefined && valorSap !== null) sap.add(String(valorSap));
-        if (valorNf !== undefined && valorNf !== null) nf.add(String(valorNf));
-      }
+    const worker = workerRef.current;
+    if (!worker || !workerProntoRef.current) return;
 
-      indices.set(String(solicitacao.idOriginal), { wbs, sap, nf });
-    }
-
-    return indices;
-  }, [dadosTabela]);
-
-  // Os filtros com múltiplas opções são convertidos em Sets uma única vez por alteração.
-  const filtrosIndexados = useMemo(() => ({
-    wbs: new Set(String(filtrosAvancados.wbs || '').split(',')),
-    sap: new Set(String(filtrosAvancados.sap || '').split(',')),
-    nf: new Set(String(filtrosAvancados.nf || '').split(',')),
-  }), [filtrosAvancados.wbs, filtrosAvancados.sap, filtrosAvancados.nf]);
-
-  const correspondeAoIndice = (indiceValores, valoresSelecionados) => {
-    if (!valoresSelecionados || valoresSelecionados.size === 0) return true;
-    if (!indiceValores) return false;
-
-    for (const valor of valoresSelecionados) {
-      if (indiceValores.has(valor)) return true;
-    }
-    return false;
-  };
-
-  // A prontidão é calculada uma vez por atualização dos dados e reaproveitada
-  // tanto no contador quanto no filtro "Somente precisam aprovar".
-  const prontidaoAprovacaoPorId = useMemo(() => {
-    const mapa = new Map();
-    for (const item of dadosTabela) {
-      mapa.set(
-        String(item.idOriginal),
-        estaProntaParaAprovacao(item, notasFiscaisNoEstoque)
-      );
-    }
-    return mapa;
-  }, [dadosTabela, notasFiscaisNoEstoque]);
-
-  const quantidadePrecisamAprovar = useMemo(() => {
-    let quantidade = 0;
-    for (const pronto of prontidaoAprovacaoPorId.values()) {
-      if (pronto) quantidade += 1;
-    }
-    return quantidade;
-  }, [prontidaoAprovacaoPorId]);
-
-  const handleLimparFiltros = () => {
-    setFiltrosAvancados({ tipo: '', id: '', solicitante: '', wbs: '', sap: '', nf: '', pl: '', filial: '', destino: '', statusExibicao: '' });
-  };
-
-  const dadosFiltrados = useMemo(() => {
-    return dadosTabela.filter((item) => {
-      if (estoqueAtual && estoqueAtual !== 'TODOS' && item.filial !== estoqueAtual) return false;
-      if (somentePrecisamAprovar && prontidaoAprovacaoPorId.get(String(item.idOriginal)) !== true) return false;
-
-      if (filtroStatus !== 'Todos') {
-        if (filtroStatus === 'Pendente' && item.status !== 'Pendente') return false;
-        if (filtroStatus === 'Em Andamento' && (item.status !== 'Em Separação' && item.status !== 'Em Andamento')) return false;
-        if (filtroStatus === 'Concluído' && (item.status !== 'Concluído' && item.statusExibicao !== 'Reintegrado')) return false;
-        if (filtroStatus === 'Recusado' && item.status !== 'Recusado') return false;
-        if (filtroStatus === 'Cancelado' && (item.status !== 'Cancelado' && item.statusExibicao !== 'Cancelado')) return false;
-      }
-
-      const tipoMapeado = filtroAtivo === "Transfer. WBS" ? "Transferencia WBS" : filtroAtivo === "Reintegração" ? "Reintegracao" : filtroAtivo;
-      if (filtroAtivo !== "Todos" && item.tipo !== tipoMapeado && item.tipo !== filtroAtivo) return false;
-
-      const indiceBusca = indicesBuscaSolicitacoes.get(String(item.idOriginal));
-
-      if (filtrosAvancados.wbs && !correspondeAoIndice(indiceBusca?.wbs, filtrosIndexados.wbs)) {
-        return false;
-      }
-
-      if (filtrosAvancados.sap && !correspondeAoIndice(indiceBusca?.sap, filtrosIndexados.sap)) {
-        return false;
-      }
-
-      if (filtrosAvancados.nf && !correspondeAoIndice(indiceBusca?.nf, filtrosIndexados.nf)) {
-        return false;
-      }
-
-      if (!verificaFiltroAvancado(item.tipo, filtrosAvancados.tipo)) return false;
-      if (!verificaFiltroAvancado(item.id, filtrosAvancados.id)) return false;
-      if (!verificaFiltroAvancado(item.solicitante, filtrosAvancados.solicitante)) return false;
-      if (!verificaFiltroAvancado(item.pl, filtrosAvancados.pl)) return false;
-      if (!verificaFiltroAvancado(item.filial, filtrosAvancados.filial)) return false;
-      if (!verificaFiltroAvancado(item.destino, filtrosAvancados.destino)) return false;
-      if (!verificaFiltroAvancado(item.statusExibicao, filtrosAvancados.statusExibicao)) return false;
-
-      if (termoPesquisaFiltro) {
-        const termo = termoPesquisaFiltro.toLowerCase();
-        if (!item.textoBuscavel.includes(termo)) return false;
-      }
-      return true;
+    const requestId = ++contadorRequisicaoWorkerRef.current;
+    requisicaoAtualWorkerRef.current = requestId;
+    setProcessandoWorker(true);
+    worker.postMessage({
+      type: 'filter',
+      version: versaoDadosWorkerRef.current,
+      requestId,
+      filtros,
+      ordenacao: criterioOrdenacao,
     });
-  }, [dadosTabela, estoqueAtual, filtroStatus, somentePrecisamAprovar, filtroAtivo, filtrosAvancados, filtrosIndexados, indicesBuscaSolicitacoes, prontidaoAprovacaoPorId, termoPesquisaFiltro]);
+  }, []);
+
+  useEffect(() => {
+    let worker;
+
+    try {
+      worker = new Worker(
+        new URL('./AcompanhamentoSolicitacoes.worker.js', import.meta.url),
+        { type: 'module' }
+      );
+    } catch (erro) {
+      console.error('Não foi possível inicializar o Web Worker do Acompanhamento.', erro);
+      return undefined;
+    }
+
+    workerRef.current = worker;
+    setWorkerInicializado(true);
+
+    worker.onmessage = (evento) => {
+      const resposta = evento.data || {};
+
+      if (resposta.type === 'ready') {
+        if (resposta.version !== versaoDadosWorkerRef.current) return;
+
+        workerProntoRef.current = true;
+        setQuantidadePrecisamAprovar(Number(resposta.approvalCount) || 0);
+
+        const configuracaoAtual = configuracaoWorkerAtualRef.current;
+        solicitarProcessamentoWorker(configuracaoAtual.filtros, configuracaoAtual.ordenacao);
+        return;
+      }
+
+      if (resposta.type === 'result') {
+        if (resposta.version !== versaoDadosWorkerRef.current) return;
+        if (resposta.requestId !== requisicaoAtualWorkerRef.current) return;
+
+        setResultadoWorker({
+          version: resposta.version,
+          indices: Array.isArray(resposta.indices) ? resposta.indices : [],
+        });
+        setQuantidadePrecisamAprovar(Number(resposta.approvalCount) || 0);
+        setProcessandoWorker(false);
+      }
+
+      if (resposta.type === 'error') {
+        console.error('Erro ao processar filtros do Acompanhamento no Worker:', resposta.message);
+        if (resposta.requestId === requisicaoAtualWorkerRef.current) {
+          setProcessandoWorker(false);
+        }
+      }
+    };
+
+    worker.onerror = (erro) => {
+      console.error('Falha no Web Worker do Acompanhamento:', erro);
+      workerProntoRef.current = false;
+      setProcessandoWorker(false);
+    };
+
+    return () => {
+      workerProntoRef.current = false;
+      worker.terminate();
+      if (workerRef.current === worker) workerRef.current = null;
+    };
+  }, [solicitarProcessamentoWorker]);
+
+  useEffect(() => {
+    const worker = workerRef.current;
+    if (!workerInicializado || !worker) return;
+
+    const version = versaoDadosWorkerRef.current + 1;
+    versaoDadosWorkerRef.current = version;
+    workerProntoRef.current = false;
+    setProcessandoWorker(true);
+    setResultadoWorker(null);
+
+    worker.postMessage({
+      type: 'set-data',
+      version,
+      registros: registrosParaWorker,
+      notasFiscaisNoEstoque: Array.from(notasFiscaisNoEstoque),
+    });
+  }, [workerInicializado, registrosParaWorker, notasFiscaisNoEstoque]);
+
+  useEffect(() => {
+    solicitarProcessamentoWorker(filtrosWorker, ordenacao);
+  }, [filtrosWorker, ordenacao, workerInicializado, solicitarProcessamentoWorker]);
 
   const dadosOrdenados = useMemo(() => {
-    const { coluna, direcao } = ordenacao;
-    if (!coluna) return dadosFiltrados;
-
-    // Decorate-sort-undecorate: cada data/texto é preparado uma vez por linha,
-    // em vez de converter os mesmos valores em cada comparação do sort.
-    const colunaData = coluna === 'dataCriacaoISO' || coluna === 'dataEntrega' || coluna === 'dataNecessidadeOriginal';
-    const preparados = dadosFiltrados.map((item, indiceOriginal) => {
-      const valorBruto = item[coluna] || '';
-      let valorOrdenacao = valorBruto;
-
-      if (colunaData) {
-        const timestamp = valorBruto ? new Date(valorBruto).getTime() : 0;
-        valorOrdenacao = Number.isFinite(timestamp) ? timestamp : 0;
-      } else if (typeof valorBruto === 'string') {
-        valorOrdenacao = valorBruto.toLowerCase();
-      }
-
-      return { item, valorOrdenacao, indiceOriginal };
-    });
-
-    preparados.sort((a, b) => {
-      if (a.valorOrdenacao < b.valorOrdenacao) return direcao === 'asc' ? -1 : 1;
-      if (a.valorOrdenacao > b.valorOrdenacao) return direcao === 'asc' ? 1 : -1;
-      return a.indiceOriginal - b.indiceOriginal;
-    });
-
-    return preparados.map((registro) => registro.item);
-  }, [dadosFiltrados, ordenacao]);
+    if (!resultadoWorker || resultadoWorker.version !== versaoDadosWorkerRef.current) return [];
+    return resultadoWorker.indices
+      .map((indice) => dadosTabela[indice])
+      .filter(Boolean);
+  }, [resultadoWorker, dadosTabela]);
 
   const kpis = useMemo(() => {
     let pendentes = 0;
@@ -1124,7 +1130,7 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
               </tr>
             </thead>
             <tbody>
-              {carregando ? (
+              {(carregando || processandoWorker) ? (
                 Array.from({ length: 5 }).map((_, i) => (
                   <tr key={`skeleton-${i}`} style={{ borderBottom: '1px solid #f1f5f9' }}>
                     <td style={{ padding: '16px' }}><div className="skeleton-box" style={{ width: '20px', height: '20px', borderRadius: '50%' }}></div></td>
@@ -1447,7 +1453,7 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
           opcoesItensPorPagina={[10, 25, 50, 100, 200, 500, 1000, 2000]}
           setItensPorPagina={setItensPorPagina}
           setPaginaAtual={setPaginaAtual}
-          carregando={carregando}
+          carregando={carregando || processandoWorker}
         />
 
       </div>
