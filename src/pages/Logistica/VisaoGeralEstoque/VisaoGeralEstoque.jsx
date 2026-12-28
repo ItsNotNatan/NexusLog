@@ -369,7 +369,7 @@ export default function VisaoGeralEstoque({ perfil }) {
         { header: 'DESCRIÇÃO', key: 'desc', width: 40 },
         { header: 'FABRICANTE', key: 'fab', width: 25 }, 
         { header: 'Saldo Atual', key: 'qtd', width: 18 },
-        { header: 'HISTÓRICO DE ENTRADAS', key: 'qtdInicial', width: 22 },
+        { header: 'Qtde. Entrada', key: 'qtdInicial', width: 22 },
         { header: 'UNID. MEDIDA', key: 'unid', width: 15 },
         { header: 'NUM DA NOTA FISCAL', key: 'nf', width: 15 },
         { header: 'FORNECEDOR / REGISTRO', key: 'fornecedor', width: 25 },
@@ -533,7 +533,7 @@ export default function VisaoGeralEstoque({ perfil }) {
                 <th style={{ padding: '16px', borderBottom: '1px solid #e2e8f0', minWidth: '200px' }}>DESCRIÇÃO</th>
                 <th style={{ padding: '16px', borderBottom: '1px solid #e2e8f0' }}>FABRICANTE</th>
                 <th style={{ padding: '16px', borderBottom: '1px solid #e2e8f0', textAlign: 'center' }}>Saldo Atual</th>
-                <th style={{ padding: '16px', borderBottom: '1px solid #e2e8f0', textAlign: 'center', minWidth: '150px' }}>HISTÓRICO DE ENTRADAS</th>
+                <th style={{ padding: '16px', borderBottom: '1px solid #e2e8f0', textAlign: 'center', minWidth: '150px' }}>Qtde. Entrada</th>
                 <th style={{ padding: '16px', borderBottom: '1px solid #e2e8f0', textAlign: 'center' }}>UNID. MEDIDA</th>
                 <th style={{ padding: '16px', borderBottom: '1px solid #e2e8f0' }}>NUM DA NOTA FISCAL</th>
                 <th style={{ padding: '16px', borderBottom: '1px solid #e2e8f0' }}>FORNECEDOR / REGISTRO</th>
