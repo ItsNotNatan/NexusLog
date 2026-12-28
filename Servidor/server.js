@@ -312,7 +312,24 @@ function servirSPA(nome, pastaDist, porta) {
   }
 
   spa.use(express.static(pastaDist));
-  spa.use((req, res) => res.sendFile(indexPath));
+  // Durante um novo build do Vite, o diretorio dist pode ser limpo e recriado.
+  // Se uma requisicao chegar nesse intervalo, responde 503 em vez de deixar
+  // o ENOENT escapar do fallback e encerrar o processo do servidor.
+  spa.use((req, res) => {
+    res.sendFile(indexPath, (erro) => {
+      if (!erro || res.headersSent) return;
+
+      if (erro.code === 'ENOENT' || erro.status === 404) {
+        return res.status(503).send(
+          `<h2>${nome}: build em atualizacao</h2>` +
+          '<p>O frontend esta sendo recompilado. Atualize a pagina em alguns instantes.</p>'
+        );
+      }
+
+      console.error(`[${nome}] Falha ao servir index.html:`, erro);
+      return res.status(500).send(`${nome}: nao foi possivel carregar o frontend.`);
+    });
+  });
   spa.listen(porta, '0.0.0.0', () => console.log(`🌐 ${nome} rodando na porta ${porta}`));
 }
 
