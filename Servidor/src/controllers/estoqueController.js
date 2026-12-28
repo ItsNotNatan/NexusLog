@@ -13,19 +13,6 @@ const listar = async (req, res) => {
   }
 };
 
-const listarHistoricoEntradas = async (req, res) => {
-  try {
-    const dados = await service.listarHistoricoEntradasEstoque(req.params.id);
-    if (!dados) {
-      return res.status(404).json({ sucesso: false, erro: 'Item de estoque não encontrado.' });
-    }
-    res.status(200).json({ sucesso: true, dados });
-  } catch (error) {
-    console.error(`[Erro ao consultar histórico de entradas do estoque ${req.params.id}]:`, error);
-    res.status(503).json({ sucesso: false, erro: 'Não foi possível consultar o histórico de entradas deste item.' });
-  }
-};
-
 // Atualiza um campo do item de estoque (edição inline).
 const atualizar = async (req, res) => {
   const { id } = req.params;
@@ -45,50 +32,19 @@ const atualizar = async (req, res) => {
       });
     }
 
+    if (error.code === 'CAMPO_PROTEGIDO' && error.statusCode === 403) {
+      return res.status(403).json({
+        sucesso: false,
+        code: error.code,
+        erro: error.message,
+      });
+    }
+
     res.status(500).json({ sucesso: false, erro: 'Falha ao gravar a alteração na base de dados.' });
-  }
-};
-
-
-const excluir = async (req, res) => {
-  try {
-    const resultado = await service.excluirItemEstoque(req.params.id, req.usuarioAtual);
-    res.status(200).json({
-      sucesso: true,
-      mensagem: resultado.auditoriaPendente
-        ? 'Item inativado. O fechamento da auditoria ficou pendente de verificação.'
-        : 'Item inativado e registrado no histórico.',
-      auditoriaPendente: Boolean(resultado.auditoriaPendente),
-    });
-  } catch (error) {
-    const status = Number(error.statusCode) || 500;
-    if (status >= 500) console.error(`[Erro ao excluir logicamente item ${req.params.id}]:`, error);
-    res.status(status).json({
-      sucesso: false,
-      code: error.code || 'ERRO_EXCLUSAO_ESTOQUE',
-      erro: status === 500
-        ? 'Falha ao excluir o item do estoque. Nenhuma exclusão foi confirmada.'
-        : error.message,
-    });
-  }
-};
-
-const listarHistoricoExclusoes = async (req, res) => {
-  try {
-    const dados = await service.listarHistoricoExclusoesEstoque();
-    res.status(200).json({ sucesso: true, dados });
-  } catch (error) {
-    console.error('[Erro ao listar histórico de exclusões do estoque]:', error);
-    res.status(503).json({ sucesso: false, erro: 'Não foi possível consultar o histórico de exclusões.' });
   }
 };
 
 module.exports = {
   listar,
-  listarHistoricoEntradas,
   atualizar,
-  excluir,
-  listarHistoricoExclusoes,
 };
-
-
