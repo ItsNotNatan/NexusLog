@@ -552,59 +552,12 @@
   animation: pulse-skeleton 1.5s cubic-bezier(0.4, 0, 0.6, 1) infinite;
 }
 
-/* Indicador de risco de prazo calculado com função e derivada. */
-.status-com-risco {
+/* Conteúdo da célula de status. */
+.status-container {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   gap: 6px;
   min-width: 0;
-}
-
-.indicador-risco-prazo {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 5px;
-  max-width: 100%;
-  padding: 4px 8px;
-  border: 1px solid transparent;
-  border-radius: 8px;
-  font-size: 0.68rem;
-  line-height: 1.25;
-  font-weight: 700;
-  cursor: help;
-  white-space: normal;
-}
-
-.indicador-risco-prazo small {
-  font-size: 0.64rem;
-  font-weight: 600;
-  opacity: 0.9;
-}
-
-.risco-prazo-normal {
-  color: #166534;
-  background: #f0fdf4;
-  border-color: #bbf7d0;
-}
-
-.risco-prazo-atencao {
-  color: #854d0e;
-  background: #fefce8;
-  border-color: #fde68a;
-}
-
-.risco-prazo-alto {
-  color: #9a3412;
-  background: #fff7ed;
-  border-color: #fed7aa;
-}
-
-.risco-prazo-critico,
-.risco-prazo-atrasado {
-  color: #991b1b;
-  background: #fef2f2;
-  border-color: #fecaca;
 }
 
