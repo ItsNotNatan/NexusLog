@@ -13,6 +13,19 @@ const listar = async (req, res) => {
   }
 };
 
+const listarHistoricoEntradas = async (req, res) => {
+  try {
+    const dados = await service.listarHistoricoEntradasEstoque(req.params.id);
+    if (!dados) {
+      return res.status(404).json({ sucesso: false, erro: 'Item de estoque não encontrado.' });
+    }
+    res.status(200).json({ sucesso: true, dados });
+  } catch (error) {
+    console.error(`[Erro ao consultar histórico de entradas do estoque ${req.params.id}]:`, error);
+    res.status(503).json({ sucesso: false, erro: 'Não foi possível consultar o histórico de entradas deste item.' });
+  }
+};
+
 // Atualiza um campo do item de estoque (edição inline).
 const atualizar = async (req, res) => {
   const { id } = req.params;
@@ -72,6 +85,7 @@ const listarHistoricoExclusoes = async (req, res) => {
 
 module.exports = {
   listar,
+  listarHistoricoEntradas,
   atualizar,
   excluir,
   listarHistoricoExclusoes,
