@@ -18,13 +18,9 @@
 const { pb, withAuth } = require('./config/pocketbase');
 const { performance } = require('perf_hooks');
 
-// Diagnostico leve de consultas: acumula tempos por colecao/operação em memoria.
-// Nenhum filtro, parametro ou conteudo dos registros e armazenado nos metricas.
-const metricasConsultas = new Map();
 // Leituras exatamente iguais que chegam enquanto a primeira esta em
 // andamento compartilham a mesma consulta.
 const leiturasEmAndamento = new Map();
-const metricasLeiturasCompartilhadas = { total: 0, porColecao: new Map() };
 
 // Cache curto somente para listagens recorrentes de solicitacoes e seus dados
 // relacionados. Estoque fica fora para preservar a leitura sempre atual do saldo.
@@ -40,119 +36,39 @@ const COLECOES_CACHE_LISTAR = new Set([
   'notas_fiscais',
 ]);
 const COLECOES_CACHE_PAGINA = new Set(['solicitacoes']);
+// Cache curto e separado para a leitura paginada do estoque. O resultado bruto
+// pode ser reutilizado por poucos segundos; qualquer escrita na colecao estoque
+// incrementa sua geracao e invalida imediatamente todas as entradas.
+// Defina DB_STOCK_READ_CACHE_TTL_MS=0 para desativar.
+const TTL_CACHE_ESTOQUE_PAGINADO_MS = (() => {
+  const valor = Number(process.env.DB_STOCK_READ_CACHE_TTL_MS ?? 2000);
+  return Number.isFinite(valor) && valor >= 0 ? valor : 2000;
+})();
 const cacheLeituras = new Map();
 const geracoesCacheColecao = new Map();
-const metricasCacheLeituras = { acertos: 0, expirados: 0 };
+// A listagem de estoque pode conter dezenas de milhares de registros.
+// Mantemos no maximo duas combinacoes em cache para limitar o uso de RAM.
+const LIMITE_ENTRADAS_CACHE_ESTOQUE = 2;
 const LIMITE_ENTRADAS_CACHE = 500;
-const LIMIAR_CONSULTA_LENTA_MS = (() => {
-  const valor = Number(process.env.DB_SLOW_QUERY_MS || 500);
-  return Number.isFinite(valor) && valor >= 0 ? valor : 500;
+
+// Limita globalmente leituras relacionadas e paginas de listagens grandes.
+// O mesmo semaforo tambem sera usado pela paginacao de estoque, evitando que
+// paginas de varias telas fiquem fora do limite quando usuarios concorrem.
+// Padrao 12; pode ser ajustado via DB_RELATED_READ_CONCURRENCY.
+const LIMITE_CONSULTAS_RELACIONADAS = (() => {
+  const valor = Number(process.env.DB_RELATED_READ_CONCURRENCY ?? 12);
+  return Number.isFinite(valor) && valor >= 1
+    ? Math.min(24, Math.max(1, Math.floor(valor)))
+    : 12;
 })();
+const filaConsultasRelacionadas = [];
+let consultasRelacionadasAtivas = 0;
 
-function contarResultado(resultado) {
-  if (Array.isArray(resultado)) return resultado.length;
-  if (resultado && Array.isArray(resultado.items)) return resultado.items.length;
-  return resultado == null ? 0 : 1;
+async function executarConsultaAutenticada(tarefa) {
+  return withAuth(tarefa);
 }
 
-function registrarMetricaConsulta(colecao, operacao, duracaoMs, duracaoComAuthMs, resultado, erro) {
-  const chave = `${colecao}.${operacao}`;
-  const atual = metricasConsultas.get(chave) || {
-    colecao, operacao, chamadas: 0, erros: 0, tempoTotalMs: 0,
-    tempoMaximoMs: 0, ultimaDuracaoMs: 0,
-    tempoTotalComAuthMs: 0, ultimaDuracaoComAuthMs: 0,
-    ultimoResultado: 0, ultimaExecucao: null,
-  };
-
-  const quantidade = contarResultado(resultado);
-  atual.chamadas += 1;
-  if (erro) atual.erros += 1;
-  // tempoTotalMs considera somente a chamada ao PocketBase, sem o custo
-  // eventual de autenticacao/reautenticacao do withAuth.
-  atual.tempoTotalMs += duracaoMs;
-  atual.tempoMaximoMs = Math.max(atual.tempoMaximoMs, duracaoMs);
-  atual.ultimaDuracaoMs = duracaoMs;
-  atual.tempoTotalComAuthMs += duracaoComAuthMs;
-  atual.ultimaDuracaoComAuthMs = duracaoComAuthMs;
-  atual.ultimoResultado = quantidade;
-  atual.ultimaExecucao = new Date().toISOString();
-  metricasConsultas.set(chave, atual);
-
-  if (LIMIAR_CONSULTA_LENTA_MS > 0 && duracaoMs >= LIMIAR_CONSULTA_LENTA_MS) {
-    const estado = erro ? 'FALHOU' : 'LENTA';
-    console.warn(`[DB ${estado}] ${chave} | ${duracaoMs.toFixed(1)} ms | registros=${quantidade}`);
-  }
-}
-
-async function medirConsulta(colecao, operacao, tarefa) {
-  const inicioTotal = performance.now();
-  let duracaoBancoMs = 0;
-  let resultado;
-  let erro = null;
-  try {
-    resultado = await withAuth(async () => {
-      const inicioBanco = performance.now();
-      try {
-        return await tarefa();
-      } finally {
-        duracaoBancoMs += performance.now() - inicioBanco;
-      }
-    });
-    return resultado;
-  } catch (error) {
-    erro = error;
-    throw error;
-  } finally {
-    registrarMetricaConsulta(
-      colecao,
-      operacao,
-      duracaoBancoMs,
-      performance.now() - inicioTotal,
-      resultado,
-      erro
-    );
-  }
-}
-
-function obterMetricasConsultas() {
-  limparCacheExpirado();
-  const consultas = [...metricasConsultas.values()]
-    .map((item) => ({
-      ...item,
-      tempoMedioMs: item.chamadas ? Number((item.tempoTotalMs / item.chamadas).toFixed(1)) : 0,
-      tempoTotalMs: Number(item.tempoTotalMs.toFixed(1)),
-      tempoMaximoMs: Number(item.tempoMaximoMs.toFixed(1)),
-      ultimaDuracaoMs: Number(item.ultimaDuracaoMs.toFixed(1)),
-      tempoMedioComAuthMs: item.chamadas ? Number((item.tempoTotalComAuthMs / item.chamadas).toFixed(1)) : 0,
-      tempoTotalComAuthMs: Number(item.tempoTotalComAuthMs.toFixed(1)),
-      ultimaDuracaoComAuthMs: Number(item.ultimaDuracaoComAuthMs.toFixed(1)),
-    }))
-    .sort((a, b) => b.tempoTotalMs - a.tempoTotalMs);
-
-  return {
-    limiarConsultaLentaMs: LIMIAR_CONSULTA_LENTA_MS,
-    totalChamadas: consultas.reduce((total, item) => total + item.chamadas, 0),
-    totalErros: consultas.reduce((total, item) => total + item.erros, 0),
-    consultas,
-    // Chamadas logicas que foram atendidas por uma leitura ja em andamento.
-    // Isso ajuda a distinguir repeticao simultanea de consultas distintas.
-    leiturasCompartilhadas: {
-      total: metricasLeiturasCompartilhadas.total,
-      porColecao: Object.fromEntries(
-        [...metricasLeiturasCompartilhadas.porColecao.entries()].sort((a, b) => a[0].localeCompare(b[0]))
-      ),
-    },
-    cacheLeituras: {
-      ttlMs: TTL_CACHE_LEITURAS_MS,
-      acertos: metricasCacheLeituras.acertos,
-      expirados: metricasCacheLeituras.expirados,
-      entradasAtivas: cacheLeituras.size,
-    },
-  };
-}
-
-// Serializacao deterministica para identificar chamadas equivalentes sem
-// guardar filtros, parametros ou valores das consultas nas metricas.
+// Serializacao deterministica para identificar chamadas equivalentes.
 function serializarChaveConsulta(valor, vistos = new WeakSet()) {
   if (valor === null) return 'null';
   const tipo = typeof valor;
@@ -211,11 +127,17 @@ function obterGeracaoCache(colecao) {
   return geracoesCacheColecao.get(colecao) || 0;
 }
 
-function cachePermitidoPara(chave, colecao) {
-  if (TTL_CACHE_LEITURAS_MS <= 0) return false;
-  if (chave.startsWith('listar:')) return COLECOES_CACHE_LISTAR.has(colecao);
-  if (chave.startsWith('pagina:')) return COLECOES_CACHE_PAGINA.has(colecao);
-  return false;
+function obterTTLCachePara(chave, colecao) {
+  if (chave.startsWith('listar:') && COLECOES_CACHE_LISTAR.has(colecao)) {
+    return TTL_CACHE_LEITURAS_MS;
+  }
+  if (chave.startsWith('pagina:') && COLECOES_CACHE_PAGINA.has(colecao)) {
+    return TTL_CACHE_LEITURAS_MS;
+  }
+  if (chave.startsWith('paginado:') && colecao === 'estoque') {
+    return TTL_CACHE_ESTOQUE_PAGINADO_MS;
+  }
+  return 0;
 }
 
 function limparCacheExpirado(agora = performance.now()) {
@@ -236,8 +158,43 @@ function invalidarCacheColecao(colecao) {
   }
 }
 
+// Semaforo global para impedir rajadas de consultas relacionadas quando
+// varias paginas/telas (ou usuarios) carregam solicitacoes simultaneamente.
+// O slot e transferido diretamente ao proximo item da fila, preservando FIFO.
+async function executarLeituraRelacionadaLimitada(tarefa) {
+  if (consultasRelacionadasAtivas >= LIMITE_CONSULTAS_RELACIONADAS) {
+    await new Promise((resolve) => {
+      filaConsultasRelacionadas.push(resolve);
+    });
+  } else {
+    consultasRelacionadasAtivas += 1;
+  }
+
+
+  try {
+    return await tarefa();
+  } finally {
+    const proximo = filaConsultasRelacionadas.shift();
+    if (proximo) {
+      // O slot continua ocupado e passa diretamente para a proxima consulta.
+      proximo();
+    } else {
+      consultasRelacionadasAtivas -= 1;
+    }
+  }
+}
+
+function deveLimitarConcorrenciaLeitura(chave, colecao) {
+  return (
+    (chave.startsWith('listar:') && COLECOES_CACHE_LISTAR.has(colecao)) ||
+    (chave.startsWith('pagina:') && COLECOES_CACHE_PAGINA.has(colecao))
+  );
+}
+
 async function executarLeituraCompartilhada(chave, colecao, tarefa) {
-  const usarCache = cachePermitidoPara(chave, colecao);
+  const ttlCacheMs = obterTTLCachePara(chave, colecao);
+  const usarCache = ttlCacheMs > 0;
+  const cacheEstoque = chave.startsWith('paginado:') && colecao === 'estoque';
   const geracaoInicial = usarCache ? obterGeracaoCache(colecao) : null;
   // Leituras iniciadas depois de uma escrita nao podem compartilhar uma
   // Promise que comecou antes dela.
@@ -246,26 +203,23 @@ async function executarLeituraCompartilhada(chave, colecao, tarefa) {
   if (usarCache) {
     const entrada = cacheLeituras.get(chave);
     if (entrada && entrada.expiraEm > performance.now() && entrada.geracao === geracaoInicial) {
-      metricasCacheLeituras.acertos += 1;
       return copiarResultadoLeitura(entrada.resultado);
     }
     if (entrada) {
       cacheLeituras.delete(chave);
-      metricasCacheLeituras.expirados += 1;
     }
   }
 
   const existente = leiturasEmAndamento.get(chaveEmAndamento);
   if (existente) {
-    metricasLeiturasCompartilhadas.total += 1;
-    metricasLeiturasCompartilhadas.porColecao.set(
-      colecao,
-      (metricasLeiturasCompartilhadas.porColecao.get(colecao) || 0) + 1
-    );
     return copiarResultadoLeitura(await existente);
   }
 
-  const promessa = Promise.resolve().then(tarefa);
+  const promessa = Promise.resolve().then(() =>
+    deveLimitarConcorrenciaLeitura(chave, colecao)
+      ? executarLeituraRelacionadaLimitada(tarefa)
+      : tarefa()
+  );
   leiturasEmAndamento.set(chaveEmAndamento, promessa);
   try {
     const resultado = await promessa;
@@ -273,6 +227,18 @@ async function executarLeituraCompartilhada(chave, colecao, tarefa) {
     // So guarda se nenhuma escrita ocorreu enquanto a consulta estava ativa.
     if (usarCache && obterGeracaoCache(colecao) === geracaoInicial) {
       limparCacheExpirado();
+
+      // Cada entrada de estoque pode ser grande. Antes de guardar uma nova
+      // combinacao, removemos a mais antiga se o limite dedicado for atingido.
+      if (cacheEstoque) {
+        const chavesEstoque = [...cacheLeituras.keys()]
+          .filter((item) => item.startsWith('paginado:estoque:'));
+        while (chavesEstoque.length >= LIMITE_ENTRADAS_CACHE_ESTOQUE) {
+          const chaveMaisAntiga = chavesEstoque.shift();
+          if (chaveMaisAntiga !== undefined) cacheLeituras.delete(chaveMaisAntiga);
+        }
+      }
+
       if (cacheLeituras.size >= LIMITE_ENTRADAS_CACHE) {
         const primeiraChave = cacheLeituras.keys().next().value;
         if (primeiraChave !== undefined) cacheLeituras.delete(primeiraChave);
@@ -280,7 +246,7 @@ async function executarLeituraCompartilhada(chave, colecao, tarefa) {
       cacheLeituras.set(chave, {
         colecao,
         geracao: geracaoInicial,
-        expiraEm: performance.now() + TTL_CACHE_LEITURAS_MS,
+        expiraEm: performance.now() + ttlCacheMs,
         resultado: copiarResultadoLeitura(resultado),
       });
     }
@@ -314,20 +280,34 @@ function paraData(valor) {
 // Texto vazio do PocketBase vira null, como era no Postgres.
 const txt = (valor) => (valor === '' || valor === undefined ? null : valor);
 
+// Itens inativados continuam guardados para auditoria, mas nao podem voltar
+// a aparecer em consultas operacionais nem ser selecionados por solicitacoes.
+function aplicarFiltroEstoqueAtivo(colecao, opcoes = {}) {
+  if (colecao !== 'estoque') return opcoes;
+
+  const filtroAtual = String(opcoes.filter || '').trim();
+  const filtroAtivo = 'excluido != true';
+  return {
+    ...opcoes,
+    filter: filtroAtual ? `(${filtroAtual}) && ${filtroAtivo}` : filtroAtivo,
+  };
+}
+
 // --------------------------------------------------------------- consultas
 // Lista tudo que casa com o filtro (o PocketBase pagina sozinho de 500 em 500).
 // Leituras idênticas simultaneas compartilham a chamada, sem cache apos a resposta.
 async function listar(colecao, opcoes = {}) {
-  const parametros = { batch: 500, ...opcoes };
+  const opcoesSeguras = aplicarFiltroEstoqueAtivo(colecao, opcoes);
+  const parametros = { batch: 500, ...opcoesSeguras };
   const serializado = serializarChaveConsulta(parametros);
   if (serializado === null) {
-    return medirConsulta(colecao, 'listar', () =>
+    return executarConsultaAutenticada(() =>
       pb.collection(colecao).getFullList(parametros)
     );
   }
   const chave = `listar:${colecao}:${serializado}`;
   return executarLeituraCompartilhada(chave, colecao, () =>
-    medirConsulta(colecao, 'listar', () => pb.collection(colecao).getFullList(parametros))
+    executarConsultaAutenticada(() => pb.collection(colecao).getFullList(parametros))
   );
 }
 
@@ -337,21 +317,40 @@ async function listar(colecao, opcoes = {}) {
 // a primeira pagina para conhecer o total e depois processamos pequenos lotes
 // paralelos, preservando filtros, ordenacao e todos os registros.
 async function listarPaginadoConcorrente(colecao, opcoes = {}, porPagina = 1000, concorrencia = 3) {
+  const opcoesSeguras = aplicarFiltroEstoqueAtivo(colecao, opcoes);
   const limitePagina = Math.max(1, Math.min(1000, Number(porPagina) || 1000));
   const limiteConcorrencia = Math.max(1, Math.min(4, Number(concorrencia) || 3));
+  const parametrosChave = serializarChaveConsulta({ opcoes: opcoesSeguras, limitePagina, limiteConcorrencia });
 
-  return medirConsulta(colecao, 'listar', async () => {
+  const executarConsultaPaginada = () => executarConsultaAutenticada(async () => {
     const collection = pb.collection(colecao);
-    const primeiraPagina = await collection.getList(1, limitePagina, opcoes);
+
+    // O total de paginas e necessario somente na primeira resposta.
+    // A partir da segunda, skipTotal evita repetir a consulta de contagem
+    // (COUNT) do PocketBase. As paginas continuam buscando todos os registros
+    // com os mesmos filtros e ordenacao; apenas os metadados de total das
+    // paginas seguintes deixam de ser calculados e retornam -1.
+    // A primeira pagina tambem usa o semaforo global compartilhado com as
+    // leituras relacionadas. Assim, varias listagens simultaneas nao somam
+    // concorrencias independentes acima do limite configurado.
+    const primeiraPagina = await executarLeituraRelacionadaLimitada(() =>
+      collection.getList(1, limitePagina, {
+        ...opcoesSeguras,
+        skipTotal: false,
+      })
+    );
     const totalPaginas = Math.max(1, Number(primeiraPagina.totalPages) || 1);
     const registros = [...(primeiraPagina.items || [])];
+    const opcoesPaginasRestantes = { ...opcoesSeguras, skipTotal: true };
 
     for (let primeira = 2; primeira <= totalPaginas; primeira += limiteConcorrencia) {
       const paginas = [];
       const ultima = Math.min(totalPaginas, primeira + limiteConcorrencia - 1);
 
       for (let numero = primeira; numero <= ultima; numero += 1) {
-        paginas.push(collection.getList(numero, limitePagina, opcoes));
+        paginas.push(executarLeituraRelacionadaLimitada(() =>
+          collection.getList(numero, limitePagina, opcoesPaginasRestantes)
+        ));
       }
 
       const resultados = await Promise.all(paginas);
@@ -362,27 +361,40 @@ async function listarPaginadoConcorrente(colecao, opcoes = {}, porPagina = 1000,
 
     return registros;
   });
+
+  // Apenas a listagem paginada do estoque recebe cache curto. A chave inclui
+  // filtros, ordenacao, tamanho de pagina e concorrencia. O cache compartilha
+  // tanto tarefas em andamento quanto resultados por ate o TTL configurado;
+  // o wrapper de escrita invalida a colecao imediatamente apos criar/editar/remover.
+  if (parametrosChave === null) return executarConsultaPaginada();
+  const chave = `paginado:${colecao}:${parametrosChave}`;
+  return executarLeituraCompartilhada(chave, colecao, executarConsultaPaginada);
 }
 
 // Uma pagina só, com o total - equivalente ao .range() + { count: 'exact' }.
 async function pagina(colecao, page, porPagina, opcoes = {}) {
-  const serializado = serializarChaveConsulta({ page, porPagina, opcoes });
+  const opcoesSeguras = aplicarFiltroEstoqueAtivo(colecao, opcoes);
+  const serializado = serializarChaveConsulta({ page, porPagina, opcoes: opcoesSeguras });
   if (serializado === null) {
-    return medirConsulta(colecao, 'pagina', () =>
-      pb.collection(colecao).getList(page, porPagina, opcoes)
+    return executarConsultaAutenticada(() =>
+      pb.collection(colecao).getList(page, porPagina, opcoesSeguras)
     );
   }
   const chave = `pagina:${colecao}:${serializado}`;
   return executarLeituraCompartilhada(chave, colecao, () =>
-    medirConsulta(colecao, 'pagina', () => pb.collection(colecao).getList(page, porPagina, opcoes))
+    executarConsultaAutenticada(() => pb.collection(colecao).getList(page, porPagina, opcoesSeguras))
   );
 }
 
 // Primeiro registro que casa, ou null. Substitui o .single() do Supabase.
 async function um(colecao, filtro, opcoes = {}) {
-  return medirConsulta(colecao, 'um', async () => {
+  const filtroBase = String(filtro || '').trim();
+  const filtroSeguro = colecao === 'estoque'
+    ? (filtroBase ? `(${filtroBase}) && excluido != true` : 'excluido != true')
+    : filtro;
+  return executarConsultaAutenticada(async () => {
     try {
-      return await pb.collection(colecao).getFirstListItem(filtro, opcoes);
+      return await pb.collection(colecao).getFirstListItem(filtroSeguro, opcoes);
     } catch (e) {
       if (e && e.status === 404) return null;
       throw e;
@@ -393,9 +405,11 @@ async function um(colecao, filtro, opcoes = {}) {
 // Busca por id, ou null se nao existir.
 async function porId(colecao, id, opcoes = {}) {
   if (!id) return null;
-  return medirConsulta(colecao, 'porId', async () => {
+  return executarConsultaAutenticada(async () => {
     try {
-      return await pb.collection(colecao).getOne(String(id), opcoes);
+      const registro = await pb.collection(colecao).getOne(String(id), opcoes);
+      if (colecao === 'estoque' && registro && registro.excluido === true) return null;
+      return registro;
     } catch (e) {
       if (e && e.status === 404) return null;
       throw e;
@@ -524,7 +538,7 @@ async function executarComConcorrenciaLimitada(lista, tarefa, concorrencia = CON
 }
 
 async function criar(colecao, dados) {
-  const resultado = await medirConsulta(colecao, 'criar', () => pb.collection(colecao).create(dados));
+  const resultado = await executarConsultaAutenticada(() => pb.collection(colecao).create(dados));
   invalidarCacheColecao(colecao);
   return resultado;
 }
@@ -534,7 +548,7 @@ async function criarVarios(colecao, listaDeDados) {
 }
 
 async function atualizar(colecao, id, dados) {
-  const resultado = await medirConsulta(colecao, 'atualizar', () =>
+  const resultado = await executarConsultaAutenticada(() =>
     pb.collection(colecao).update(String(id), dados)
   );
   invalidarCacheColecao(colecao);
@@ -542,7 +556,7 @@ async function atualizar(colecao, id, dados) {
 }
 
 async function remover(colecao, id) {
-  const resultado = await medirConsulta(colecao, 'remover', () => pb.collection(colecao).delete(String(id)));
+  const resultado = await executarConsultaAutenticada(() => pb.collection(colecao).delete(String(id)));
   invalidarCacheColecao(colecao);
   return resultado;
 }
@@ -576,7 +590,9 @@ function emFila(tarefa) {
 module.exports = {
   pb, withAuth, f,
   dt, paraData, txt,
-  listar, listarPaginadoConcorrente, pagina, um, porId, listarPorIds, obterMetricasConsultas,
+  listar, listarPaginadoConcorrente, pagina, um, porId, listarPorIds,
   criar, criarVarios, atualizar, remover, removerOnde, atualizarOnde,
   emFila,
 };
+
+
