@@ -1,4 +1,3 @@
-// =================================================================
 // ARQUIVO: src/services/estoqueService.js
 // DESCRICAO: Estoque fisico no PocketBase e calculo central de reservas.
 // =================================================================
@@ -821,12 +820,14 @@ const atualizarItemEstoque = async (id, dadosAtualizados) =>
   const usuarioEditor = dadosAtualizados.usuario_editor || 'Sistema';
   delete dadosAtualizados.usuario_editor;
 
-  const camposExclusivosDaExclusao = [
-    'excluido', 'excluido_em', 'excluido_por_id', 'excluido_por_nome', 'excluido_por_email',
-    'historico_entradas',
-  ];
-  if (camposExclusivosDaExclusao.some((campo) => Object.prototype.hasOwnProperty.call(dadosAtualizados, campo))) {
-    throw criarErroExclusao('CAMPO_PROTEGIDO', 'Campos internos de exclusão e histórico só podem ser alterados pelas rotinas internas do sistema.', 403);
+  // A quantidade inicial é imutável: só pode ser definida pelas rotinas internas
+  // de criação e pela migração de implantação. O saldo atual continua editável.
+  if (Object.prototype.hasOwnProperty.call(dadosAtualizados, 'quantidade_inicial')
+      || Object.prototype.hasOwnProperty.call(dadosAtualizados, 'historico_entradas')) {
+    const erro = new Error('A quantidade inicial do estoque não pode ser alterada manualmente.');
+    erro.statusCode = 403;
+    erro.code = 'CAMPO_PROTEGIDO';
+    throw erro;
   }
 
   // O saldo fisico do estoque deve ser sempre um inteiro nao negativo.
@@ -857,41 +858,8 @@ const atualizarItemEstoque = async (id, dadosAtualizados) =>
   const itemAntigo = await db.porId('estoque', id);
   if (!itemAntigo) throw new Error('Item de estoque nao encontrado.');
 
-  // Se o saldo aumentar por edição manual na Visão Geral, registra apenas a diferença
-  // positiva. A quantidade anterior continua preservada no restante do histórico.
-  if (Object.prototype.hasOwnProperty.call(dadosAtualizados, 'quantidade_disponivel')) {
-    const saldoAnterior = Math.max(0, Number(itemAntigo.quantidade_disponivel || 0));
-    const saldoNovo = Math.max(0, Number(dadosAtualizados.quantidade_disponivel || 0));
-    const quantidadeAdicionada = saldoNovo - saldoAnterior;
-
-    if (quantidadeAdicionada > 0) {
-      const historicoEntradas = Array.isArray(itemAntigo.historico_entradas)
-        ? itemAntigo.historico_entradas
-        : [];
-      dadosAtualizados.historico_entradas = [
-        ...historicoEntradas,
-        {
-          tipo: 'Ajuste manual de entrada',
-          quantidade: quantidadeAdicionada,
-          data_entrada: new Date().toISOString(),
-          solicitacao_id: '',
-          ps: '',
-          solicitacao_item_id: '',
-          nf_entrada: String(itemAntigo.nf_entrada || ''),
-          documento_compras: String(itemAntigo.documento_compras || ''),
-          usuario: String(usuarioEditor || 'Sistema'),
-          observacao: 'Aumento manual do saldo na Visão Geral do Estoque.',
-        },
-      ];
-    }
-  }
-
   const historico = [];
   for (const campo in dadosAtualizados) {
-    // O histórico de entradas é um JSON crescente e já tem sua própria trilha.
-    // Não o duplicamos em historico_edicoes (campos de texto limitados a 2.000 chars).
-    if (campo === 'historico_entradas') continue;
-
     const valorVelho = String(itemAntigo[campo] ?? '');
     const valorNovo = String(dadosAtualizados[campo] ?? '');
 
@@ -915,289 +883,12 @@ const atualizarItemEstoque = async (id, dadosAtualizados) =>
   return true;
 });
 
-
-// Erros de regra de negocio retornados ao controller sem apagar o item.
-function criarErroExclusao(codigo, mensagem, statusCode = 409) {
-  const erro = new Error(mensagem);
-  erro.code = codigo;
-  erro.statusCode = statusCode;
-  return erro;
-}
-
-// Crossdockings podem referenciar o estoque indiretamente por filial + NF +
-// pedido + SAP, mesmo quando solicitacoes_itens.estoque_id ainda esta vazio.
-// Essa consulta considera todos os status: concluida/cancelada tambem e historico.
-async function localizarVinculosCrossdockingImplicitos(itemEstoque) {
-  const filial = String(itemEstoque.filial_id || '').trim();
-  const nfEstoque = normalizarIdentificador(itemEstoque.nf_entrada);
-  const pedidoEstoque = normalizarIdentificador(itemEstoque.documento_compras);
-  const sapEstoque = normalizarIdentificador(itemEstoque.desenho_sap);
-
-  if (!filial || !nfEstoque || !pedidoEstoque) return [];
-
-  const crossdockings = await db.listar('solicitacoes', {
-    filter: db.f('tipo = {:tipo} && filial_origem_id = {:filial}', {
-      tipo: 'Crossdocking',
-      filial,
-    }),
-    fields: 'id,ps,tipo,filial_origem_id,documento_compras,observacoes,status,created_at',
-    batch: 500,
-  });
-
-  if (crossdockings.length === 0) return [];
-
-  const ids = crossdockings.map((solicitacao) => String(solicitacao.id));
-  const [notas, itens] = await Promise.all([
-    db.listarPorIds('notas_fiscais', 'solicitacao_id', ids, {
-      fields: 'solicitacao_id,numero_nf',
-    }),
-    db.listarPorIds('solicitacoes_itens', 'solicitacao_id', ids, {
-      fields: 'id,solicitacao_id,estoque_id,desenho_sap_manual,nf_entrada,documento_compras',
-    }),
-  ]);
-
-  const notasPorSolicitacao = new Map();
-  for (const nota of notas) {
-    const chave = String(nota.solicitacao_id || '');
-    if (!notasPorSolicitacao.has(chave)) notasPorSolicitacao.set(chave, []);
-    notasPorSolicitacao.get(chave).push(nota.numero_nf);
-  }
-
-  const itensPorSolicitacao = new Map();
-  for (const linha of itens) {
-    const chave = String(linha.solicitacao_id || '');
-    if (!itensPorSolicitacao.has(chave)) itensPorSolicitacao.set(chave, []);
-    itensPorSolicitacao.get(chave).push(linha);
-  }
-
-  const encontrados = [];
-  for (const solicitacao of crossdockings) {
-    const id = String(solicitacao.id);
-    const linhas = itensPorSolicitacao.get(id) || [];
-    const nfsSolicitacao = [
-      ...(notasPorSolicitacao.get(id) || []),
-      ...linhas.map((linha) => linha.nf_entrada),
-    ].map(normalizarIdentificador).filter(Boolean);
-    const pedidosSolicitacao = [
-      solicitacao.documento_compras,
-      ...linhas.map((linha) => linha.documento_compras),
-    ].map(normalizarIdentificador).filter(Boolean);
-
-    // Algumas solicitações podem conter mais de uma NF/pedido; qualquer chave
-    // que corresponda ao item é suficiente para interromper uma exclusão insegura.
-    if (!nfsSolicitacao.includes(nfEstoque)) continue;
-    if (!pedidosSolicitacao.includes(pedidoEstoque)) continue;
-
-    // No motor de reservas, Crossdocking sem linhas e sem indicacao de saida
-    // parcial corresponde a saida total da NF + pedido: todos os itens do grupo.
-    if (linhas.length === 0) {
-      if (!/sa[íi]da\s+parcial/i.test(String(solicitacao.observacoes || ''))) {
-        encontrados.push(solicitacao);
-      }
-      continue;
-    }
-
-    const linhasSemVinculo = linhas.filter((linha) => !String(linha.estoque_id || '').trim());
-    const temLinhaAmbigua = linhasSemVinculo.some((linha) => {
-      const sapLinha = normalizarIdentificador(linha.desenho_sap_manual);
-      // Sem SAP suficiente para excluir uma correspondencia, bloqueamos.
-      // E uma decisao conservadora: melhor exigir conferencia do que perder historico.
-      if (!sapEstoque || !sapLinha) return true;
-      return sapLinha === sapEstoque;
-    });
-
-    if (temLinhaAmbigua) encontrados.push(solicitacao);
-  }
-
-  return encontrados;
-}
-
-async function verificarVinculosAntesDaExclusao(item) {
-  // Nao filtra status. Uma linha em solicitacoes_itens bloqueia mesmo que a
-  // solicitacao esteja concluida, cancelada ou com o cabecalho indisponivel.
-  const vinculosDiretos = await db.listar('solicitacoes_itens', {
-    filter: db.f('estoque_id = {:estoqueId}', { estoqueId: String(item.id) }),
-    fields: 'id,solicitacao_id,estoque_id',
-    batch: 500,
-  });
-
-  if (vinculosDiretos.length > 0) {
-    const idsSolicitacoes = [...new Set(vinculosDiretos.map((linha) => linha.solicitacao_id).filter(Boolean).map(String))];
-    const solicitacoes = idsSolicitacoes.length > 0
-      ? await db.listarPorIds('solicitacoes', 'id', idsSolicitacoes, { fields: 'id,ps,status,tipo' })
-      : [];
-    const identificadores = solicitacoes.map((solicitacao) => solicitacao.ps).filter(Boolean).slice(0, 5);
-    const sufixo = identificadores.length ? ` Referências: ${identificadores.join(', ')}.` : '';
-    throw criarErroExclusao(
-      'ESTOQUE_VINCULADO',
-      `Exclusão bloqueada: este item está vinculado a ${vinculosDiretos.length} linha(s) de solicitação.${sufixo}`
-    );
-  }
-
-  const vinculosCrossdocking = await localizarVinculosCrossdockingImplicitos(item);
-  if (vinculosCrossdocking.length > 0) {
-    const identificadores = vinculosCrossdocking.map((solicitacao) => solicitacao.ps || solicitacao.id).slice(0, 5);
-    throw criarErroExclusao(
-      'ESTOQUE_VINCULADO_CROSSDOCKING',
-      `Exclusão bloqueada: o item corresponde a um Crossdocking pela filial, NF e pedido de compra${identificadores.length ? ` (${identificadores.join(', ')})` : ''}.`
-    );
-  }
-}
-
-// Exclusao logica: preserva a linha original no banco e grava uma copia imutavel
-// dos dados e da identidade do administrador em uma colecao separada.
-const excluirItemEstoque = async (id, usuarioAdministrador) => db.emFila(async () => {
-  const item = await db.porId('estoque', id);
-  if (!item) {
-    throw criarErroExclusao('ITEM_NAO_ENCONTRADO', 'Item de estoque não encontrado ou já inativado.', 404);
-  }
-
-  try {
-    await verificarVinculosAntesDaExclusao(item);
-  } catch (erro) {
-    if (erro && erro.statusCode) throw erro;
-    console.error('[Falha ao verificar vínculos antes da exclusão]:', erro);
-    throw criarErroExclusao(
-      'FALHA_VERIFICACAO_VINCULOS',
-      'Não foi possível verificar todas as solicitações relacionadas. Nenhuma exclusão foi realizada. Tente novamente.',
-      503
-    );
-  }
-
-  if (String((usuarioAdministrador && usuarioAdministrador.cargo) || '').trim().toUpperCase() !== 'ADM') {
-    throw criarErroExclusao('ACESSO_NEGADO', 'Somente administradores (ADM) podem excluir itens do estoque.', 403);
-  }
-
-  const idAdministrador = String((usuarioAdministrador && usuarioAdministrador.id) || '');
-  if (!idAdministrador) {
-    throw criarErroExclusao('ADMIN_NAO_IDENTIFICADO', 'Não foi possível identificar o administrador responsável.', 401);
-  }
-
-  // Segunda conferência imediatamente antes de gravar a exclusão. Isso reduz
-  // a janela em que uma sessão poderia continuar autorizada após rebaixamento.
-  let administradorAtual;
-  try {
-    administradorAtual = await db.porId('usuarios', idAdministrador);
-  } catch (erro) {
-    console.error('[Falha ao reconfirmar o administrador antes da exclusão]:', erro);
-    throw criarErroExclusao(
-      'FALHA_VALIDACAO_ADMIN',
-      'Não foi possível confirmar sua permissão no banco. Nenhuma exclusão foi realizada.',
-      503
-    );
-  }
-
-  if (!administradorAtual || String(administradorAtual.cargo || '').trim().toUpperCase() !== 'ADM') {
-    throw criarErroExclusao('ACESSO_NEGADO', 'Somente administradores (ADM) podem excluir itens do estoque.', 403);
-  }
-
-  const nomeAdministrador = String(
-    administradorAtual.nome_completo || administradorAtual.nome || administradorAtual.email || 'Administrador'
-  );
-  const emailAdministrador = String(administradorAtual.email || '');
-  const dataExclusao = new Date().toISOString();
-  let auditoria;
-  try {
-    // A auditoria é criada primeiro. Se não puder ser persistida, o item continua ativo.
-    auditoria = await db.criar('historico_exclusoes_estoque', {
-      estoque_id: String(item.id),
-      usuario_id: idAdministrador,
-      usuario_nome: nomeAdministrador,
-      usuario_email: emailAdministrador,
-      usuario_cargo: 'ADM',
-      status: 'EM_ANDAMENTO',
-      data_exclusao: dataExclusao,
-      dados_item: { ...item },
-      erro: '',
-    });
-  } catch (erro) {
-    console.error('[Falha ao registrar auditoria de exclusão]:', erro);
-    throw criarErroExclusao(
-      'FALHA_AUDITORIA',
-      'Não foi possível registrar a auditoria. O item não foi excluído.',
-      503
-    );
-  }
-
-  try {
-    await db.atualizar('estoque', item.id, {
-      excluido: true,
-      excluido_em: dataExclusao,
-      excluido_por_id: idAdministrador,
-      excluido_por_nome: nomeAdministrador,
-      excluido_por_email: emailAdministrador,
-    });
-  } catch (erro) {
-    try {
-      await db.atualizar('historico_exclusoes_estoque', auditoria.id, {
-        status: 'FALHA',
-        erro: String((erro && erro.message) || 'Falha ao inativar o item.').slice(0, 1000),
-      });
-    } catch (erroAuditoria) {
-      console.error('[Falha adicional ao atualizar a auditoria da exclusão]:', erroAuditoria);
-    }
-    console.error('[Falha ao inativar item do estoque]:', erro);
-    throw criarErroExclusao(
-      'FALHA_INATIVACAO',
-      'Não foi possível inativar o item. O registro original foi mantido.',
-      503
-    );
-  }
-
-  try {
-    await db.atualizar('historico_exclusoes_estoque', auditoria.id, { status: 'CONCLUIDA' });
-    return { auditoriaPendente: false };
-  } catch (erro) {
-    // O registro principal já guarda excluido_em e o administrador; a auditoria
-    // independente também existe com status EM_ANDAMENTO e snapshot completo.
-    // A resposta informa a pendência em vez de fingir que o fechamento foi gravado.
-    console.error('[Item inativado, mas o fechamento da auditoria ficou pendente]:', erro);
-    return { auditoriaPendente: true };
-  }
-});
-
-const listarHistoricoExclusoesEstoque = async () => db.listar('historico_exclusoes_estoque', {
-  sort: '-created_at',
-  batch: 100,
-});
-
-const listarHistoricoEntradasEstoque = async (id) => {
-  const item = await db.porId('estoque', String(id));
-  if (!item) return null;
-
-  const historico = Array.isArray(item.historico_entradas)
-    ? item.historico_entradas
-    : [];
-  const registros = historico
-    .filter((registro) => registro && typeof registro === 'object')
-    .map((registro) => ({
-      ...registro,
-      quantidade: Math.max(0, Number(registro.quantidade) || 0),
-    }))
-    .sort((a, b) => {
-      const dataA = new Date(a.data_entrada || 0).getTime() || 0;
-      const dataB = new Date(b.data_entrada || 0).getTime() || 0;
-      return dataB - dataA;
-    });
-
-  return {
-    estoqueId: String(item.id),
-    historico: registros,
-    totalQuantidade: registros.reduce((total, registro) => total + registro.quantidade, 0),
-  };
-};
-
 module.exports = {
   listarEstoqueGeral,
-  listarHistoricoEntradasEstoque,
   atualizarItemEstoque,
-  excluirItemEstoque,
-  listarHistoricoExclusoesEstoque,
   calcularReservasPendentes,
   obterMetricasDesempenhoEstoque,
   registrarTempoJsonEstoque,
   registrarTempoRespostaEstoque,
   TIPOS_QUE_RESERVAM,
 };
-
-

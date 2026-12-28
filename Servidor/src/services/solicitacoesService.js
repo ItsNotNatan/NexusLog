@@ -1,4 +1,3 @@
-// =================================================================
 // ARQUIVO: src/services/solicitacoesService.js
 // DESCRICAO: Lógica de negócio (Fuso Horário Brasil UTC-3 + Curas Universais)
 // =================================================================
@@ -132,25 +131,6 @@ const normalizarIdentificador = (valor) => {
   const invalidos = ['', '-', '—', '--', 'SEM-NF', 'SEM-PN', 'SEM-PEDIDO', 'N/A', 'NA'];
   return invalidos.includes(normalizado) ? '' : normalizado;
 };
-
-// Registra uma entrada positiva no histórico do próprio item de estoque.
-// O evento é salvo junto com o saldo no mesmo registro do PocketBase.
-const criarEventoHistoricoEntrada = (tipo, quantidade, solicitacao, item, extras = {}) => ({
-  tipo: String(tipo || 'Entrada'),
-  quantidade: Math.max(0, Number(quantidade) || 0),
-  data_entrada: new Date().toISOString(),
-  solicitacao_id: String(solicitacao?.id || ''),
-  ps: String(solicitacao?.ps || ''),
-  solicitacao_item_id: String(item?.id || ''),
-  nf_entrada: String(item?.nf_entrada || item?.nfEntrada || ''),
-  documento_compras: String(item?.documento_compras || item?.docCompras || ''),
-  usuario: String(extras.usuario || ''),
-  observacao: String(extras.observacao || ''),
-  ...extras,
-});
-
-const obterHistoricoEntradas = (itemEstoque) =>
-  Array.isArray(itemEstoque?.historico_entradas) ? itemEstoque.historico_entradas : [];
 
 // O cruzamento de Crossdocking depende obrigatoriamente da NF e do Pedido de Compra.
 const correspondeNFEPedido = (nfEsperada, pedidoEsperado, nfRecebida, pedidoRecebido) => {
@@ -1294,7 +1274,7 @@ const acharIdOriginalNoTexto = (observacoes) => {
 
 // ===================== PROCESSAMENTO DE STATUS E DEDUÇÃO =====================
 
-const atualizarStatus = async (id, statusRecebido, motivoRecusa, numeroPL, usuarioId) =>
+const atualizarStatus = async (id, statusRecebido, motivoRecusa, numeroPL) =>
   db.emFila(async () => {
   const solicitacao = await db.porId('solicitacoes', id);
   if (!solicitacao) throw new Error('Solicitação não encontrada.');
@@ -1311,23 +1291,6 @@ const atualizarStatus = async (id, statusRecebido, motivoRecusa, numeroPL, usuar
   const atualizacaoPS = { status: statusFinal };
   const foiAprovado = statusFinal === 'Em Separação' || statusFinal === 'Concluído';
   const acabouDeSerAprovado = solicitacao.status === 'Pendente' && foiAprovado;
-
-  // Solicitações urgentes exigem aprovação exclusiva de Administrador (ADM).
-  // A validação ocorre no backend, dentro da mesma fila da mudança de status,
-  // e consulta o cargo atual no PocketBase para não confiar em cargo antigo
-  // gravado no JWT ou no navegador.
-  if (acabouDeSerAprovado && solicitacao.entrega_urgente === true) {
-    const usuarioAutenticado = usuarioId
-      ? await db.porId('usuarios', String(usuarioId))
-      : null;
-
-    if (!usuarioAutenticado || usuarioAutenticado.cargo !== 'ADM') {
-      const erro = new Error('Somente um Administrador (ADM) pode aprovar solicitações urgentes.');
-      erro.code = 'URGENT_APPROVAL_ADMIN_ONLY';
-      erro.statusCode = 403;
-      throw erro;
-    }
-  }
 
   // A aprovação só pode começar depois de confirmar, no servidor, que o saldo
   // continua livre. Se falhar, nem o status nem o PL são alterados.
@@ -1394,14 +1357,9 @@ const atualizarStatus = async (id, statusRecebido, motivoRecusa, numeroPL, usuar
             wbs: item.wbs_element || '-',
             nome_projeto: item.nome_projeto || '',
             alocacao: item.alocacao || 'Pendente',
-            quantidade_disponivel: item.quantidade_solicitada,
+            quantidade_disponivel: Number(item.quantidade_solicitada) || 0,
+            quantidade_inicial: Number(item.quantidade_solicitada) || 0,
             status: 'Disponível',
-            historico_entradas: [criarEventoHistoricoEntrada(
-              'Entrada de material',
-              item.quantidade_solicitada,
-              solicitacao,
-              item
-            )],
             fornecedor: item.fornecedor || '',
             referencia: item.referencia || '',
             unidade_medida: item.unidade_medida_manual || 'Unid',
@@ -1837,14 +1795,8 @@ const atualizarStatus = async (id, statusRecebido, motivoRecusa, numeroPL, usuar
             desenho_sap: estoqueFisico.desenho_sap, part_number: estoqueFisico.part_number,
             fabricante: estoqueFisico.fabricante || '', descricao: estoqueFisico.descricao,
             nf_entrada: estoqueFisico.nf_entrada, documento_compras: estoqueFisico.documento_compras,
-            quantidade_disponivel: quantidadeRetirada, status: 'Disponível', wbs: solicitacao.wbs_destino,
-            historico_entradas: [criarEventoHistoricoEntrada(
-              'Transferência WBS recebida',
-              quantidadeRetirada,
-              solicitacao,
-              item,
-              { estoque_origem_id: String(estoqueFisico.id), wbs_origem: String(estoqueFisico.wbs || ''), wbs_destino: String(solicitacao.wbs_destino || '') }
-            )],
+            quantidade_disponivel: quantidadeRetirada, quantidade_inicial: quantidadeRetirada,
+            status: 'Disponível', wbs: solicitacao.wbs_destino,
             nome_projeto: solicitacao.destino || estoqueFisico.nome_projeto || '',
             // Transferências em lote entram como estoque normal: sem destaque amarelo
             // e disponíveis para uma transferência WBS convencional posterior.
@@ -1933,13 +1885,8 @@ const atualizarStatus = async (id, statusRecebido, motivoRecusa, numeroPL, usuar
                 desenho_sap: item.desenho_sap_manual || item.desenhoSAP || '-', part_number: item.part_number_manual || '-',
                 fabricante: item.fabricante || '', descricao: item.descricao_manual || 'Item Reintegrado',
                 nf_entrada: item.nf_entrada || '', documento_compras: item.documento_compras || '',
-                quantidade_disponivel: quantidadeDevolvida, status: 'Disponível', wbs: item.wbs_element || '',
-                historico_entradas: [criarEventoHistoricoEntrada(
-                  'Reintegração recebida',
-                  quantidadeDevolvida,
-                  solicitacao,
-                  item
-                )],
+                quantidade_disponivel: quantidadeDevolvida, quantidade_inicial: quantidadeDevolvida,
+                status: 'Disponível', wbs: item.wbs_element || '',
                 nome_projeto: item.nome_projeto || '', is_transferencia: false, alocacao: item.alocacao || '',
                 fornecedor: item.fornecedor || '', referencia: item.referencia || '',
                 unidade_medida: item.unidade_medida_manual || 'Unid', emissao_nf: item.emissao_nf || '',
@@ -1952,17 +1899,11 @@ const atualizarStatus = async (id, statusRecebido, motivoRecusa, numeroPL, usuar
             } catch (e) { continue; }
           } else {
             const novaQuantidade = Number(estoqueAtual.quantidade_disponivel || 0) + quantidadeDevolvida;
-            const novoHistoricoEntradas = [
-              ...obterHistoricoEntradas(estoqueAtual),
-              criarEventoHistoricoEntrada('Reintegração recebida', quantidadeDevolvida, solicitacao, item),
-            ];
             await db.atualizar('estoque', estoqueAtual.id, {
               quantidade_disponivel: novaQuantidade,
               status: 'Disponível',
-              historico_entradas: novoHistoricoEntradas,
             });
             estoqueAtual.quantidade_disponivel = novaQuantidade;
-            estoqueAtual.historico_entradas = novoHistoricoEntradas;
             estoqueAtual.status = 'Disponível';
           }
 
@@ -2026,18 +1967,7 @@ const reverterItemParaEstoque = async (idItem, qtdDevolver) =>
   if (!itemEstoque) throw new Error('Material não encontrado no estoque para devolução.');
 
   const qtdRealDevolver = qtdDevolver ? Number(qtdDevolver) : Number(itemPedido.quantidade_solicitada);
-  const solicitacaoOrigem = itemPedido.solicitacao_id
-    ? await db.porId('solicitacoes', itemPedido.solicitacao_id)
-    : null;
-  const novoHistoricoEntradas = [
-    ...obterHistoricoEntradas(itemEstoque),
-    criarEventoHistoricoEntrada('Devolução ao estoque', qtdRealDevolver, solicitacaoOrigem, itemPedido),
-  ];
-  await db.atualizar('estoque', itemEstoque.id, {
-    quantidade_disponivel: Number(itemEstoque.quantidade_disponivel || 0) + qtdRealDevolver,
-    status: 'Disponível',
-    historico_entradas: novoHistoricoEntradas,
-  });
+  await db.atualizar('estoque', itemEstoque.id, { quantidade_disponivel: Number(itemEstoque.quantidade_disponivel || 0) + qtdRealDevolver, status: 'Disponível' });
 
   const novaQtdPedido = Number(itemPedido.quantidade_solicitada) - qtdRealDevolver;
   if (novaQtdPedido <= 0) await db.remover('solicitacoes_itens', idItem);
@@ -2134,4 +2064,3 @@ module.exports = {
   criarRobotica, criarGeneralStock,
   obterMetricasDesempenhoCriacaoSolicitacao
 };
-

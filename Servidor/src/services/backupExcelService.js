@@ -1,4 +1,3 @@
-// =================================================================
 // ARQUIVO: src/services/backupExcelService.js
 // DESCRICAO: Consulta os dados do backup no processo principal e delega
 //            agrupamento, montagem e gravacao do XLSX ao Worker Pool.
@@ -66,6 +65,7 @@ const CAMPOS_ESTOQUE_BACKUP = [
   'descricao',
   'part_number',
   'quantidade_disponivel',
+  'quantidade_inicial',
   'referencia',
   'unidade_medida',
   'nf_entrada',
