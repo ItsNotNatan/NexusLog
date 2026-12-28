@@ -10,7 +10,8 @@ const router = express.Router();
 const ctrl = require('../controllers/usuariosController');
 
 // 2. Importamos o Middleware de segurança
-const verificarToken = require('../middlewares/authMiddleware'); 
+const verificarToken = require('../middlewares/authMiddleware');
+const autorizarAdmin = require('../middlewares/autorizarAdmin');
 
 // ==========================================================
 // 🔴 ROTAS PROTEGIDAS (EXIGEM TOKEN JWT VÁLIDO)
@@ -20,12 +21,13 @@ const verificarToken = require('../middlewares/authMiddleware');
 router.get('/listar', verificarToken, ctrl.listar);
 
 // Criar um novo utilizador (A rota que estava a faltar!)
-router.post('/criar', verificarToken, ctrl.criar);
+router.post('/criar', verificarToken, autorizarAdmin, ctrl.criar);
 
 // Atualizar um utilizador existente (Também estava a faltar!)
-router.patch('/:id', verificarToken, ctrl.atualizar);
+router.patch('/:id', verificarToken, autorizarAdmin, ctrl.atualizar);
 
 // Excluir um utilizador com confirmação de senha
-router.delete('/:id', verificarToken, ctrl.deletar);
+router.delete('/:id', verificarToken, autorizarAdmin, ctrl.deletar);
 
 module.exports = router;
+
