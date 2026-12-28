@@ -71,6 +71,7 @@ export default function PainelAprovacao() {
   } catch (erro) { }
 
   const podeEditar = usuarioLogado?.cargo === 'ADM' || usuarioLogado?.cargo === 'LIDER';
+  const podeAprovarUrgentes = usuarioLogado?.cargo === 'ADM';
 
   useEffect(() => {
     const buscarDados = async (silencioso = false) => {
@@ -314,6 +315,19 @@ export default function PainelAprovacao() {
 
   const handleAprovar = async (e, idOriginal) => {
     e.stopPropagation();
+
+    const solicitacaoAlvo = dadosTabela.find(item => item.idOriginal === idOriginal);
+    const ehUrgente = Boolean(solicitacaoAlvo?.entregaUrgente || solicitacaoAlvo?.entrega_urgente);
+
+    if (ehUrgente && !podeAprovarUrgentes) {
+      showAlert(
+        'Aprovação restrita',
+        'Somente um Administrador (ADM) pode aprovar solicitações urgentes.',
+        'warning'
+      );
+      return;
+    }
+
     const confirmado = await showConfirm(
       "Aprovar Solicitação",
       "Tem certeza que deseja aprovar esta solicitação?",
@@ -634,6 +648,7 @@ export default function PainelAprovacao() {
                     const idUnico = `geral-${linha.idOriginal}`;
                     const isExpandida = linhaExpandida === idUnico;
                     const isCrossdocking = linha.tipo === 'Crossdocking';
+                    const ehUrgente = Boolean(linha.entregaUrgente || linha.entrega_urgente);
                     let nfNoEstoque = true;
 
                     if (isCrossdocking && linha.nfCrossdocking) {
@@ -669,6 +684,16 @@ export default function PainelAprovacao() {
                               <div style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '6px 12px', backgroundColor: '#fef3c7', color: '#d97706', borderRadius: '6px', fontSize: '0.8rem', fontWeight: '500', marginLeft: '12px' }}>
                                 <AlertCircle size={16} /> Aguardando NF {linha.nfCrossdocking}
                               </div>
+                            ) : ehUrgente && !podeAprovarUrgentes ? (
+                              <button
+                                className="btn-acao-lista btn-aprovar-solid azul"
+                                type="button"
+                                disabled
+                                title="Somente Administrador (ADM) pode aprovar solicitações urgentes"
+                                style={{ opacity: 0.58, cursor: 'not-allowed' }}
+                              >
+                                <AlertCircle size={16} /> Exclusivo ADM
+                              </button>
                             ) : (
                               <button className="btn-acao-lista btn-aprovar-solid azul" onClick={(e) => handleAprovar(e, linha.idOriginal)}>
                                 <Check size={16} /> Aprovar
@@ -730,6 +755,7 @@ export default function PainelAprovacao() {
                   {entradasPendentesPaginadas.map((linha) => {
                     const idUnico = `entrada-${linha.idOriginal}`;
                     const isExpandida = linhaExpandida === idUnico;
+                    const ehUrgente = Boolean(linha.entregaUrgente || linha.entrega_urgente);
 
                     return (
                       <React.Fragment key={idUnico}>
@@ -754,9 +780,21 @@ export default function PainelAprovacao() {
                             <button className="btn-acao-lista btn-recusar-outline" onClick={(e) => abrirModalRecusa(e, linha.idOriginal)}>
                               <X size={16} /> Recusar
                             </button>
-                            <button className="btn-acao-lista btn-aprovar-solid" onClick={(e) => handleAprovar(e, linha.idOriginal)}>
-                              <Check size={16} /> Aprovar
-                            </button>
+                            {ehUrgente && !podeAprovarUrgentes ? (
+                              <button
+                                className="btn-acao-lista btn-aprovar-solid"
+                                type="button"
+                                disabled
+                                title="Somente Administrador (ADM) pode aprovar solicitações urgentes"
+                                style={{ opacity: 0.58, cursor: 'not-allowed' }}
+                              >
+                                <AlertCircle size={16} /> Exclusivo ADM
+                              </button>
+                            ) : (
+                              <button className="btn-acao-lista btn-aprovar-solid" onClick={(e) => handleAprovar(e, linha.idOriginal)}>
+                                <Check size={16} /> Aprovar
+                              </button>
+                            )}
                           </div>
                         </div>
 
