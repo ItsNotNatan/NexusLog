@@ -47,11 +47,6 @@ export default function VisaoGeralEstoque({ perfil }) {
   const [itemSelecionado, setItemSelecionado] = useState(null);
   const [historicoDemandas, setHistoricoDemandas] = useState([]);
   const [carregandoHistorico, setCarregandoHistorico] = useState(false);
-  const [modalHistoricoEntradasAberto, setModalHistoricoEntradasAberto] = useState(false);
-  const [itemHistoricoEntradas, setItemHistoricoEntradas] = useState(null);
-  const [historicoEntradas, setHistoricoEntradas] = useState([]);
-  const [totalHistoricoEntradas, setTotalHistoricoEntradas] = useState(0);
-  const [carregandoHistoricoEntradas, setCarregandoHistoricoEntradas] = useState(false);
   const [editCell, setEditCell] = useState({ id: null, field: null });
   const [editValue, setEditValue] = useState("");
 
@@ -137,45 +132,6 @@ export default function VisaoGeralEstoque({ perfil }) {
     setHistoricoDemandas([]);
   };
 
-
-  const abrirHistoricoEntradas = async (item) => {
-    setItemHistoricoEntradas(item);
-    setHistoricoEntradas([]);
-    setTotalHistoricoEntradas(0);
-    setModalHistoricoEntradasAberto(true);
-    setCarregandoHistoricoEntradas(true);
-
-    try {
-      const resposta = await apiFetch(`/estoque/${item.id}/historico-entradas`);
-      if (!resposta.sucesso || !resposta.dados) {
-        throw new Error(resposta.erro || 'Falha ao consultar o histórico de entradas.');
-      }
-
-      setHistoricoEntradas(Array.isArray(resposta.dados.historico) ? resposta.dados.historico : []);
-      setTotalHistoricoEntradas(Number(resposta.dados.totalQuantidade) || 0);
-    } catch (error) {
-      console.error('Falha ao buscar histórico de entradas:', error);
-      setModalHistoricoEntradasAberto(false);
-      setItemHistoricoEntradas(null);
-      showAlert('Erro', error.message || 'Não foi possível carregar o histórico de entradas.', 'error');
-    } finally {
-      setCarregandoHistoricoEntradas(false);
-    }
-  };
-
-  const fecharModalHistoricoEntradas = () => {
-    if (carregandoHistoricoEntradas) return;
-    setModalHistoricoEntradasAberto(false);
-    setItemHistoricoEntradas(null);
-    setHistoricoEntradas([]);
-    setTotalHistoricoEntradas(0);
-  };
-
-  const formatarDataHoraHistorico = (valor) => {
-    if (!valor) return '-';
-    const data = new Date(valor);
-    return Number.isNaN(data.getTime()) ? '-' : data.toLocaleString('pt-BR');
-  };
 
 
   const confirmarExclusaoItem = async () => {
@@ -412,7 +368,8 @@ export default function VisaoGeralEstoque({ perfil }) {
         { header: 'REFERÊNCIA', key: 'ref', width: 20 },
         { header: 'DESCRIÇÃO', key: 'desc', width: 40 },
         { header: 'FABRICANTE', key: 'fab', width: 25 }, 
-        { header: 'QTDE ENTRADA', key: 'qtd', width: 15 },
+        { header: 'QTDE ENTRADA (SALDO)', key: 'qtd', width: 18 },
+        { header: 'HISTÓRICO DE ENTRADAS', key: 'qtdInicial', width: 22 },
         { header: 'UNID. MEDIDA', key: 'unid', width: 15 },
         { header: 'NUM DA NOTA FISCAL', key: 'nf', width: 15 },
         { header: 'FORNECEDOR / REGISTRO', key: 'fornecedor', width: 25 },
@@ -440,6 +397,7 @@ export default function VisaoGeralEstoque({ perfil }) {
           desc: item.descricao || '-',
           fab: item.fabricante || item.fabricante_manual || '-', 
           qtd: Number(item.quantidade_disponivel) || 0,
+          qtdInicial: Number(item.quantidade_inicial ?? item.quantidade_disponivel) || 0,
           unid: item.unidade_medida || '-',
           nf: item.nf_entrada || '-',
           fornecedor: item.fornecedor || '-',
@@ -677,19 +635,8 @@ export default function VisaoGeralEstoque({ perfil }) {
                         )}
                       </td>
 
-                      <td style={{ padding: '10px 12px', textAlign: 'center', whiteSpace: 'nowrap' }}>
-                        <button
-                          type="button"
-                          className="btn-historico-entradas-estoque"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            abrirHistoricoEntradas(item);
-                          }}
-                          title="Consultar o histórico das quantidades que entraram neste item"
-                        >
-                          <History size={15} />
-                          Ver histórico
-                        </button>
+                      <td style={{ padding: '12px 16px', textAlign: 'center', fontSize: '0.85rem', color: '#475569', fontWeight: '700' }}>
+                        {new Intl.NumberFormat('pt-BR').format(Number(item.quantidade_inicial ?? item.quantidade_disponivel) || 0)}
                       </td>
 
                       <td style={{ padding: '12px 16px', fontSize: '0.80rem', textAlign: 'center' }}>
@@ -785,85 +732,6 @@ export default function VisaoGeralEstoque({ perfil }) {
           </div>
         )}
       </div>
-
-      {modalHistoricoEntradasAberto && (
-        <div
-          className="modal-historico-entradas-overlay"
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) fecharModalHistoricoEntradas();
-          }}
-        >
-          <section className="modal-historico-entradas" role="dialog" aria-modal="true" aria-labelledby="titulo-historico-entradas">
-            <header className="modal-historico-entradas-cabecalho">
-              <div>
-                <h3 id="titulo-historico-entradas"><History size={20} /> Histórico de entradas do material</h3>
-                <p>
-                  SAP: <strong>{itemHistoricoEntradas?.desenho_sap || '-'}</strong>
-                  {' · '}PN: <strong>{itemHistoricoEntradas?.part_number || '-'}</strong>
-                </p>
-                <p className="modal-historico-entradas-descricao">{itemHistoricoEntradas?.descricao || 'Sem descrição'}</p>
-              </div>
-              <button type="button" onClick={fecharModalHistoricoEntradas} aria-label="Fechar histórico" disabled={carregandoHistoricoEntradas}>
-                <X size={22} />
-              </button>
-            </header>
-
-            <div className="modal-historico-entradas-resumo">
-              <span>Quantidade total registrada como entrada</span>
-              <strong>{new Intl.NumberFormat('pt-BR').format(totalHistoricoEntradas)} {itemHistoricoEntradas?.unidade_medida || 'unid.'}</strong>
-              <small>Somatório dos movimentos positivos registrados para este item.</small>
-            </div>
-
-            <div className="modal-historico-entradas-conteudo">
-              {carregandoHistoricoEntradas ? (
-                <div className="modal-historico-entradas-vazio">
-                  <Loader2 className="animate-spin" size={28} />
-                  <span>Carregando histórico...</span>
-                </div>
-              ) : historicoEntradas.length === 0 ? (
-                <div className="modal-historico-entradas-vazio">
-                  <History size={28} />
-                  <strong>Nenhuma entrada registrada.</strong>
-                  <span>Este histórico começa a ser preenchido a partir desta atualização. As entradas anteriores não podem ser reconstruídas com precisão, pois o sistema ainda não armazenava esses movimentos separadamente.</span>
-                </div>
-              ) : (
-                <div className="tabela-historico-entradas-wrapper">
-                  <table className="tabela-historico-entradas">
-                    <thead>
-                      <tr>
-                        <th>DATA</th>
-                        <th>TIPO DE MOVIMENTO</th>
-                        <th>QUANTIDADE</th>
-                        <th>PS</th>
-                        <th>NOTA FISCAL</th>
-                        <th>PEDIDO DE COMPRA</th>
-                        <th>RESPONSÁVEL / OBSERVAÇÃO</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {historicoEntradas.map((registro, indice) => (
-                        <tr key={`${registro.solicitacao_item_id || registro.solicitacao_id || registro.data_entrada || 'mov'}-${indice}`}>
-                          <td>{formatarDataHoraHistorico(registro.data_entrada)}</td>
-                          <td>{registro.tipo || 'Entrada'}</td>
-                          <td className="quantidade-historico-entrada">+{new Intl.NumberFormat('pt-BR').format(Number(registro.quantidade) || 0)}</td>
-                          <td>{registro.ps || '-'}</td>
-                          <td>{registro.nf_entrada || '-'}</td>
-                          <td>{registro.documento_compras || '-'}</td>
-                          <td>{registro.usuario || registro.observacao || '-'}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </div>
-
-            <footer className="modal-historico-entradas-rodape">
-              <button type="button" onClick={fecharModalHistoricoEntradas} disabled={carregandoHistoricoEntradas}>Fechar</button>
-            </footer>
-          </section>
-        </div>
-      )}
 
       {modalAberto && (
         <div style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: 'rgba(15, 23, 42, 0.6)', backdropFilter: 'blur(3px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 9999 }}>
