@@ -823,9 +823,10 @@ const atualizarItemEstoque = async (id, dadosAtualizados) =>
 
   const camposExclusivosDaExclusao = [
     'excluido', 'excluido_em', 'excluido_por_id', 'excluido_por_nome', 'excluido_por_email',
+    'historico_entradas',
   ];
   if (camposExclusivosDaExclusao.some((campo) => Object.prototype.hasOwnProperty.call(dadosAtualizados, campo))) {
-    throw criarErroExclusao('CAMPO_PROTEGIDO', 'Os campos de exclusão só podem ser alterados pela rotina administrativa.', 403);
+    throw criarErroExclusao('CAMPO_PROTEGIDO', 'Campos internos de exclusão e histórico só podem ser alterados pelas rotinas internas do sistema.', 403);
   }
 
   // O saldo fisico do estoque deve ser sempre um inteiro nao negativo.
@@ -856,8 +857,41 @@ const atualizarItemEstoque = async (id, dadosAtualizados) =>
   const itemAntigo = await db.porId('estoque', id);
   if (!itemAntigo) throw new Error('Item de estoque nao encontrado.');
 
+  // Se o saldo aumentar por edição manual na Visão Geral, registra apenas a diferença
+  // positiva. A quantidade anterior continua preservada no restante do histórico.
+  if (Object.prototype.hasOwnProperty.call(dadosAtualizados, 'quantidade_disponivel')) {
+    const saldoAnterior = Math.max(0, Number(itemAntigo.quantidade_disponivel || 0));
+    const saldoNovo = Math.max(0, Number(dadosAtualizados.quantidade_disponivel || 0));
+    const quantidadeAdicionada = saldoNovo - saldoAnterior;
+
+    if (quantidadeAdicionada > 0) {
+      const historicoEntradas = Array.isArray(itemAntigo.historico_entradas)
+        ? itemAntigo.historico_entradas
+        : [];
+      dadosAtualizados.historico_entradas = [
+        ...historicoEntradas,
+        {
+          tipo: 'Ajuste manual de entrada',
+          quantidade: quantidadeAdicionada,
+          data_entrada: new Date().toISOString(),
+          solicitacao_id: '',
+          ps: '',
+          solicitacao_item_id: '',
+          nf_entrada: String(itemAntigo.nf_entrada || ''),
+          documento_compras: String(itemAntigo.documento_compras || ''),
+          usuario: String(usuarioEditor || 'Sistema'),
+          observacao: 'Aumento manual do saldo na Visão Geral do Estoque.',
+        },
+      ];
+    }
+  }
+
   const historico = [];
   for (const campo in dadosAtualizados) {
+    // O histórico de entradas é um JSON crescente e já tem sua própria trilha.
+    // Não o duplicamos em historico_edicoes (campos de texto limitados a 2.000 chars).
+    if (campo === 'historico_entradas') continue;
+
     const valorVelho = String(itemAntigo[campo] ?? '');
     const valorNovo = String(dadosAtualizados[campo] ?? '');
 
@@ -1127,8 +1161,35 @@ const listarHistoricoExclusoesEstoque = async () => db.listar('historico_excluso
   batch: 100,
 });
 
+const listarHistoricoEntradasEstoque = async (id) => {
+  const item = await db.porId('estoque', String(id));
+  if (!item) return null;
+
+  const historico = Array.isArray(item.historico_entradas)
+    ? item.historico_entradas
+    : [];
+  const registros = historico
+    .filter((registro) => registro && typeof registro === 'object')
+    .map((registro) => ({
+      ...registro,
+      quantidade: Math.max(0, Number(registro.quantidade) || 0),
+    }))
+    .sort((a, b) => {
+      const dataA = new Date(a.data_entrada || 0).getTime() || 0;
+      const dataB = new Date(b.data_entrada || 0).getTime() || 0;
+      return dataB - dataA;
+    });
+
+  return {
+    estoqueId: String(item.id),
+    historico: registros,
+    totalQuantidade: registros.reduce((total, registro) => total + registro.quantidade, 0),
+  };
+};
+
 module.exports = {
   listarEstoqueGeral,
+  listarHistoricoEntradasEstoque,
   atualizarItemEstoque,
   excluirItemEstoque,
   listarHistoricoExclusoesEstoque,
