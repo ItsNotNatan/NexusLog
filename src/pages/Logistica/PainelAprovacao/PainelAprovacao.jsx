@@ -16,6 +16,47 @@ import { useAlert } from '../../../contexts/AlertContext';
 import { apiFetch } from '../../../services/api';
 import { formatarDinheiroTempoReal } from '../../../utils/formatadores';
 
+// Uma pendência de aprovação é considerada atrasada quando sua Data de Necessidade
+// já passou (ontem ou antes). Datas ausentes não são classificadas como atraso.
+const obterDataISO = (valor) => {
+  if (!valor) return null;
+  if (valor instanceof Date) {
+    return Number.isNaN(valor.getTime()) ? null : valor.toISOString().slice(0, 10);
+  }
+
+  const texto = String(valor).trim();
+  if (!texto || texto === '-' || texto === '—' || texto.toLowerCase() === 'null') return null;
+
+  const iso = texto.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
+
+  const brasileiro = texto.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+  if (brasileiro) return `${brasileiro[3]}-${brasileiro[2]}-${brasileiro[1]}`;
+
+  const data = new Date(texto);
+  return Number.isNaN(data.getTime()) ? null : data.toISOString().slice(0, 10);
+};
+
+const obterHojeBrasilISO = () => {
+  const partes = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Sao_Paulo',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit'
+  }).formatToParts(new Date());
+  const valores = Object.fromEntries(partes.map(parte => [parte.type, parte.value]));
+  return `${valores.year}-${valores.month}-${valores.day}`;
+};
+
+const solicitacaoEstaAtrasada = (solicitacao, hojeISO = obterHojeBrasilISO()) => {
+  const primeiroItem = Array.isArray(solicitacao?.itens) ? solicitacao.itens[0] : null;
+  const dataNecessidade = obterDataISO(
+    solicitacao?.data_necessidade || solicitacao?.dataNecessidade ||
+    primeiroItem?.data_necessidade || primeiroItem?.dataNecessidade
+  );
+  return Boolean(dataNecessidade && dataNecessidade < hojeISO);
+};
+
 const obterNomeFilial = (codigo) => {
   if (!codigo || codigo === '-') return 'N/D';
   const codLimpo = String(codigo).toUpperCase().trim();
@@ -50,6 +91,7 @@ export default function PainelAprovacao() {
   const [dadosTabela, setDadosTabela] = useState([]);
   const [estoque, setEstoque] = useState([]);
   const [termoPesquisa, setTermoPesquisa] = useState('');
+  const [somenteEmAtraso, setSomenteEmAtraso] = useState(false);
   const [carregando, setCarregando] = useState(true);
 
   const [linhaExpandida, setLinhaExpandida] = useState(null);
@@ -173,6 +215,9 @@ export default function PainelAprovacao() {
   };
 
   const dadosFiltrados = dadosTabela.filter((linha) => {
+    // O filtro é uma ferramenta exclusiva do ADM. Ele considera a Data de
+    // Necessidade da solicitação; sem essa data, o registro não é marcado como atrasado.
+    if (somenteEmAtraso && (!podeAprovarUrgentes || !solicitacaoEstaAtrasada(linha))) return false;
     if (!termoPesquisa) return true;
     const termoLower = termoPesquisa.toLowerCase();
     return (
@@ -182,6 +227,9 @@ export default function PainelAprovacao() {
       (linha.filial && linha.filial.toLowerCase().includes(termoLower))
     );
   });
+  const quantidadeAtrasadas = podeAprovarUrgentes
+    ? dadosTabela.filter(linha => solicitacaoEstaAtrasada(linha)).length
+    : 0;
 
   const entradasPendentes = dadosFiltrados.filter(item => String(item.tipo).trim() === 'Entrada');
   const outrasPendentes = dadosFiltrados.filter(item => String(item.tipo).trim() !== 'Entrada');
@@ -607,14 +655,57 @@ export default function PainelAprovacao() {
         <p>Analise e aprove as solicitações pendentes para dar andamento à operação.</p>
       </header>
 
-      <div className="pesquisa-wrapper-direita">
-        <Search className="icone-pesquisa-dir" size={18} />
-        <input
-          type="text"
-          placeholder="Buscar por PS, WBS, Filial ou Solicitante..."
-          value={termoPesquisa}
-          onChange={(e) => setTermoPesquisa(e.target.value)}
-        />
+      <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap', marginBottom: '24px' }}>
+        <div className="pesquisa-wrapper-direita" style={{ marginBottom: 0 }}>
+          <Search className="icone-pesquisa-dir" size={18} />
+          <input
+            type="text"
+            placeholder="Buscar por PS, WBS, Filial ou Solicitante..."
+            value={termoPesquisa}
+            onChange={(e) => setTermoPesquisa(e.target.value)}
+          />
+        </div>
+
+        {podeAprovarUrgentes && (
+          <button
+            type="button"
+            aria-pressed={somenteEmAtraso}
+            title="Mostrar somente solicitações pendentes cuja Data de Necessidade já passou"
+            onClick={() => {
+              setSomenteEmAtraso(valor => !valor);
+              setPaginaGeral(1);
+              setPaginaEntradas(1);
+            }}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: '8px',
+              padding: '11px 14px',
+              borderRadius: '8px',
+              border: somenteEmAtraso ? '1px solid #fecaca' : '1px solid #e2e8f0',
+              background: somenteEmAtraso ? '#fef2f2' : '#ffffff',
+              color: somenteEmAtraso ? '#b91c1c' : '#475569',
+              fontSize: '0.875rem',
+              fontWeight: 600,
+              cursor: 'pointer',
+              whiteSpace: 'nowrap',
+              boxShadow: '0 1px 2px rgba(0,0,0,0.02)'
+            }}
+          >
+            <Clock size={16} />
+            {somenteEmAtraso ? 'Mostrar todas' : 'Somente em atraso'}
+            <span style={{
+              minWidth: '22px',
+              padding: '2px 6px',
+              borderRadius: '999px',
+              background: somenteEmAtraso ? '#fee2e2' : '#f1f5f9',
+              color: somenteEmAtraso ? '#991b1b' : '#475569',
+              fontSize: '0.75rem',
+              textAlign: 'center'
+            }}>{quantidadeAtrasadas}</span>
+          </button>
+        )}
       </div>
 
       {carregando ? (
@@ -639,7 +730,7 @@ export default function PainelAprovacao() {
                 <div className="circulo-check verde-claro">
                   <Check size={24} />
                 </div>
-                <span>Nenhuma solicitação pendente</span>
+                <span>{somenteEmAtraso ? 'Nenhuma solicitação em atraso' : 'Nenhuma solicitação pendente'}</span>
               </div>
             ) : (
               <>
@@ -747,7 +838,7 @@ export default function PainelAprovacao() {
                 <div className="circulo-check verde-claro">
                   <Check size={24} />
                 </div>
-                <span>Nenhuma entrada pendente</span>
+                <span>{somenteEmAtraso ? 'Nenhuma entrada em atraso' : 'Nenhuma entrada pendente'}</span>
               </div>
             ) : (
               <>
