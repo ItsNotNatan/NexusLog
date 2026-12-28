@@ -1,4 +1,3 @@
-// =====================================================================
 // ARQUIVO: src/workers/backupExcelWorker.js
 // DESCRICAO: Worker persistente para montar e gravar backups Excel.
 //            Recebe varias tarefas do WorkerPool sem recriar a thread.
@@ -43,7 +42,8 @@ function configurarCabecalho(sheet) {
     { header: 'NUM SAP | DESENHO', key: 'sap', width: 20 },
     { header: 'DESCRIÇÃO', key: 'desc', width: 40 },
     { header: 'FABRICANTE', key: 'pn', width: 25 },
-    { header: 'QTDE ENTRADA', key: 'qtd', width: 15 },
+    { header: 'QTDE ENTRADA (SALDO)', key: 'qtd', width: 18 },
+    { header: 'HISTÓRICO DE ENTRADAS', key: 'qtdInicial', width: 22 },
     { header: 'REFERÊNCIA', key: 'ref', width: 20 },
     { header: 'UNID. MEDIDA', key: 'unid', width: 15 },
     { header: 'NUM DA NOTA FISCAL', key: 'nf', width: 20 },
@@ -80,6 +80,7 @@ function adicionarItemNaAba(sheet, item) {
     desc: item.descricao || '-',
     pn: item.part_number || '-',
     qtd: item.quantidade_disponivel || 0,
+    qtdInicial: item.quantidade_inicial ?? item.quantidade_disponivel ?? 0,
     ref: item.referencia || '-',
     unid: item.unidade_medida || 'Unid',
     nf: item.nf_entrada || '-',
