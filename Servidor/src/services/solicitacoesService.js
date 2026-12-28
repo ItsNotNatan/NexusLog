@@ -1275,7 +1275,7 @@ const acharIdOriginalNoTexto = (observacoes) => {
 
 // ===================== PROCESSAMENTO DE STATUS E DEDUÇÃO =====================
 
-const atualizarStatus = async (id, statusRecebido, motivoRecusa, numeroPL) =>
+const atualizarStatus = async (id, statusRecebido, motivoRecusa, numeroPL, usuarioId) =>
   db.emFila(async () => {
   const solicitacao = await db.porId('solicitacoes', id);
   if (!solicitacao) throw new Error('Solicitação não encontrada.');
@@ -1292,6 +1292,23 @@ const atualizarStatus = async (id, statusRecebido, motivoRecusa, numeroPL) =>
   const atualizacaoPS = { status: statusFinal };
   const foiAprovado = statusFinal === 'Em Separação' || statusFinal === 'Concluído';
   const acabouDeSerAprovado = solicitacao.status === 'Pendente' && foiAprovado;
+
+  // Solicitações urgentes exigem aprovação exclusiva de Administrador (ADM).
+  // A validação ocorre no backend, dentro da mesma fila da mudança de status,
+  // e consulta o cargo atual no PocketBase para não confiar em cargo antigo
+  // gravado no JWT ou no navegador.
+  if (acabouDeSerAprovado && solicitacao.entrega_urgente === true) {
+    const usuarioAutenticado = usuarioId
+      ? await db.porId('usuarios', String(usuarioId))
+      : null;
+
+    if (!usuarioAutenticado || usuarioAutenticado.cargo !== 'ADM') {
+      const erro = new Error('Somente um Administrador (ADM) pode aprovar solicitações urgentes.');
+      erro.code = 'URGENT_APPROVAL_ADMIN_ONLY';
+      erro.statusCode = 403;
+      throw erro;
+    }
+  }
 
   // A aprovação só pode começar depois de confirmar, no servidor, que o saldo
   // continua livre. Se falhar, nem o status nem o PL são alterados.
@@ -2062,3 +2079,4 @@ module.exports = {
   criarRobotica, criarGeneralStock,
   obterMetricasDesempenhoCriacaoSolicitacao
 };
+
