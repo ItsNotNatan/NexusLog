@@ -8,9 +8,6 @@ const autorizarAdmin = require('../middlewares/autorizarAdmin');
 // 🟢 ROTA PÚBLICA: O cliente pode ver o estoque sem login
 router.get('/listar', ctrl.listar);
 
-// Consulta sob demanda do histórico de quantidades que entraram neste item.
-router.get('/:id/historico-entradas', ctrl.listarHistoricoEntradas);
-
 // 🔴 ROTA PROTEGIDA: Apenas a logística (com token JWT) pode editar o estoque
 router.patch('/:id', verificarToken, ctrl.atualizar);
 
