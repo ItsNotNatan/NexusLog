@@ -1,11 +1,11 @@
 // =================================================================
 // ARQUIVO: src/pages/Logistica/VisaoGeralEstoque/VisaoGeralEstoque.jsx
 // =================================================================
-import React, { useState, useEffect, useContext, useMemo } from 'react';
-import { Search, Loader2, PackageOpen, X, History, Download, DollarSign, ChevronLeft, ChevronRight, Filter } from 'lucide-react';
+import React, { useState, useEffect, useContext } from 'react';
+import { Search, Loader2, PackageOpen, X, History, Download, DollarSign, ChevronLeft, ChevronRight, Filter, Trash2 } from 'lucide-react';
 import { AuthContext } from '../../../contexts/AuthContext';
 import { useAlert } from '../../../contexts/AlertContext';
-import { apiFetch } from '../../../services/api';
+import { apiFetch, urlDoServidor } from '../../../services/api';
 import TabelaDemandas from '../../../components/TabelaDemandas/TabelaDemandas';
 // ✨ IMPORTAR O NOVO MODAL
 import FiltroEstoque from '../../../components/FiltroEstoque/FiltroEstoque'; 
@@ -14,27 +14,6 @@ import { saveAs } from 'file-saver';
 import { io } from 'socket.io-client';
 import './VisaoGeralEstoque.css';
 
-// Função pura compartilhada pela filtragem memoizada da Visão Geral.
-const verificaFiltroAvancado = (valorItem, valorFiltro) => {
-  if (!valorFiltro) return true;
-
-  // Se for Intervalo (Range) ex: "123 - 456"
-  if (valorFiltro.includes(' - ')) {
-    const [de, ate] = valorFiltro.split(' - ');
-    const val = String(valorItem).toUpperCase();
-    const limiteInf = de ? String(de).toUpperCase() : null;
-    const limiteSup = ate ? String(ate).toUpperCase() : null;
-
-    if (limiteInf && limiteSup) return val >= limiteInf && val <= limiteSup;
-    if (limiteInf) return val >= limiteInf;
-    if (limiteSup) return val <= limiteSup;
-  }
-
-  // Se forem Múltiplas Tags separadas por vírgula
-  const tagsArray = valorFiltro.split(',');
-  return tagsArray.includes(String(valorItem));
-};
-
 export default function VisaoGeralEstoque({ perfil }) {
   const { estoqueAtual, filiaisGlobais, usuario } = useContext(AuthContext);
   const { showAlert, showLoading, closeAlert } = useAlert();
@@ -42,14 +21,6 @@ export default function VisaoGeralEstoque({ perfil }) {
   const [estoque, setEstoque] = useState([]);
   const [carregando, setCarregando] = useState(true);
   const [termoPesquisa, setTermoPesquisa] = useState('');
-  const [termoPesquisaAplicado, setTermoPesquisaAplicado] = useState('');
-
-  // Aguarda uma pausa curta na digitacao para evitar filtrar todos os materiais
-  // repetidamente a cada tecla. O campo continua respondendo imediatamente.
-  useEffect(() => {
-    const timer = setTimeout(() => setTermoPesquisaAplicado(termoPesquisa), 150);
-    return () => clearTimeout(timer);
-  }, [termoPesquisa]);
 
   // ✨ ESTADOS PARA OS FILTROS AVANÇADOS (Agora com 'referencia' incluída!)
   const [modalFiltroAberto, setModalFiltroAberto] = useState(false);
@@ -68,6 +39,9 @@ export default function VisaoGeralEstoque({ perfil }) {
   const itensPorPagina = 20;
 
   const podeEditar = usuario?.cargo === 'ADM' || usuario?.cargo === 'LIDER';
+  const podeExcluir = usuario?.cargo === 'ADM';
+  const [itemParaExcluir, setItemParaExcluir] = useState(null);
+  const [excluindoItem, setExcluindoItem] = useState(false);
 
   const [modalAberto, setModalAberto] = useState(false);
   const [itemSelecionado, setItemSelecionado] = useState(null);
@@ -105,65 +79,29 @@ export default function VisaoGeralEstoque({ perfil }) {
   };
 
   useEffect(() => {
-    let efeitoAtivo = true;
-    let timerAtualizacao = null;
-    let buscaEmAndamento = false;
-    let atualizacaoPendente = false;
-
-    const buscarEstoque = async (silencioso = false) => {
-      // Evita que uma segunda listagem pesada comece enquanto a anterior
-      // ainda esta sendo processada. Guarda apenas uma atualizacao pendente.
-      if (buscaEmAndamento) {
-        atualizacaoPendente = true;
-        return;
-      }
-
-      buscaEmAndamento = true;
+    const buscarEstoque = async () => {
       try {
-        if (!silencioso && efeitoAtivo) setCarregando(true);
+        setCarregando(true);
         const urlEstoque = estoqueAtual === 'TODOS' ? '/estoque/listar' : `/estoque/listar?filial=${estoqueAtual}`;
         const resposta = await apiFetch(urlEstoque);
-        if (efeitoAtivo && resposta?.sucesso) setEstoque(resposta.dados || []);
+        if (resposta.sucesso) setEstoque(resposta.dados || []);
       } catch (error) {
-        if (efeitoAtivo) showAlert("Erro", "Não foi possível carregar os dados.", "error");
+        showAlert("Erro", "Não foi possível carregar os dados.", "error");
       } finally {
-        buscaEmAndamento = false;
-        if (!silencioso && efeitoAtivo) setCarregando(false);
-
-        if (efeitoAtivo && atualizacaoPendente) {
-          atualizacaoPendente = false;
-          if (!timerAtualizacao) {
-            timerAtualizacao = setTimeout(() => {
-              timerAtualizacao = null;
-              buscarEstoque(true);
-            }, 100);
-          }
-        }
+        setCarregando(false);
       }
     };
-
+    
     buscarEstoque();
 
-    const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:3001';
-    const SOCKET_URL = API_URL.replace(/\/api\/?$/, ''); 
-    const socket = io(SOCKET_URL, { transports: ['websocket', 'polling'] });
-
+    const socket = io(urlDoServidor(), { transports: ['websocket', 'polling'] });
+    
     socket.on('estoque_atualizado', () => {
       console.log('⚡ Saldo de estoque alterado! Atualizando números...');
-      // Janela fixa de 1,2 s: coalesce eventos do mesmo lote sem reiniciar
-      // o timer a cada notificacao recebida.
-      if (timerAtualizacao) return;
-      timerAtualizacao = setTimeout(() => {
-        timerAtualizacao = null;
-        buscarEstoque(true);
-      }, 1200);
+      buscarEstoque();
     });
 
-    return () => {
-      efeitoAtivo = false;
-      if (timerAtualizacao) clearTimeout(timerAtualizacao);
-      socket.disconnect();
-    };
+    return () => socket.disconnect();
   }, [estoqueAtual, showAlert]);
 
   const handleDuploCliqueItem = async (item) => {
@@ -194,42 +132,62 @@ export default function VisaoGeralEstoque({ perfil }) {
     setHistoricoDemandas([]);
   };
 
-  const startEditing = (id, field, value, type) => {
-    if (!podeEditar) return;
 
-    setEditCell({ id, field });
-    let valFormatado = value ?? "";
-    if (type === 'date' && valFormatado && String(valFormatado).includes('T')) {
-      valFormatado = String(valFormatado).split('T')[0];
+  const confirmarExclusaoItem = async () => {
+    if (!itemParaExcluir || excluindoItem || !podeExcluir) return;
+
+    setExcluindoItem(true);
+    try {
+      const resposta = await apiFetch(`/estoque/${encodeURIComponent(itemParaExcluir.id)}`, {
+        method: 'DELETE',
+      });
+
+      if (!resposta?.sucesso) {
+        throw new Error(resposta?.erro || 'O servidor não confirmou a exclusão.');
+      }
+
+      setEstoque((itens) => itens.filter((item) => String(item.id) !== String(itemParaExcluir.id)));
+      setEditCell((atual) => atual.id === itemParaExcluir.id ? { id: null, field: null } : atual);
+      setItemParaExcluir(null);
+
+      if (resposta.auditoriaPendente) {
+        showAlert(
+          'Item inativado com pendência',
+          'O item saiu do estoque operacional e os dados do administrador foram preservados. O fechamento da auditoria precisa ser verificado.',
+          'warning'
+        );
+      } else {
+        showAlert('Item inativado', 'O item foi retirado do estoque operacional e registrado no histórico.', 'success');
+      }
+    } catch (error) {
+      showAlert('Não foi possível excluir', error.message || 'A operação foi bloqueada pelo servidor.', 'error');
+    } finally {
+      setExcluindoItem(false);
     }
-    setEditValue(String(valFormatado));
+  };
+
+  const startEditing = (id, field, value, type) => {
+    if (!podeEditar) return; 
+    
+    setEditCell({ id, field });
+    let valFormatado = value || "";
+    if (type === 'date' && valFormatado && valFormatado.includes('T')) {
+      valFormatado = valFormatado.split('T')[0];
+    }
+    setEditValue(valFormatado);
   };
 
   const saveEditing = async (id, field, originalValue) => {
-    if (String(editValue) !== String(originalValue ?? '')) {
+    if (String(editValue) !== String(originalValue || '')) {
       let valorFinal = editValue;
-
-      if (field === 'quantidade_disponivel') {
-        const textoQuantidade = String(editValue).trim();
-        const quantidade = Number(textoQuantidade);
-        if (!/^\d+$/.test(textoQuantidade) || !Number.isSafeInteger(quantidade)) {
-          showAlert(
-            "Quantidade inválida",
-            "Informe somente números inteiros, sem letras, pontos, vírgulas ou símbolos.",
-            "error"
-          );
-          setEditCell({ id: null, field: null });
-          return;
-        }
-        valorFinal = quantidade;
-      } else if (field === 'valor_unitario') {
-        if (typeof editValue === 'string') {
-          let v = editValue.replace(/[^\d.,-]/g, '');
-          if (v.includes('.') && v.includes(',')) v = v.replace(/\./g, '').replace(',', '.');
-          else if (v.includes(',')) v = v.replace(',', '.');
-          valorFinal = parseFloat(v) || 0;
+      if (field === 'quantidade_disponivel' || field === 'valor_unitario') {
+        if (field === 'valor_unitario' && typeof editValue === 'string') {
+           let v = editValue.replace(/[^\d.,-]/g, '');
+           if (v.includes('.') && v.includes(',')) v = v.replace(/\./g, '').replace(',', '.');
+           else if (v.includes(',')) v = v.replace(',', '.');
+           valorFinal = parseFloat(v) || 0;
         } else {
-          valorFinal = editValue ? Number(editValue) : 0;
+           valorFinal = editValue ? Number(editValue) : 0;
         }
       }
 
@@ -247,11 +205,7 @@ export default function VisaoGeralEstoque({ perfil }) {
         if (resposta.sucesso) {
           showAlert("Sucesso!", "A informação foi atualizada no sistema.", "success");
         } else {
-          showAlert(
-            "Erro",
-            resposta.erro || "Falha ao atualizar o campo no servidor.",
-            "error"
-          );
+          showAlert("Erro", "Falha ao atualizar o campo no servidor.", "error");
         }
       } catch (error) {
         showAlert("Erro de Conexão", "Não foi possível ligar ao servidor.", "error");
@@ -282,21 +236,9 @@ export default function VisaoGeralEstoque({ perfil }) {
       return (
         <input
           autoFocus
-          type={field === 'quantidade_disponivel' ? 'text' : type}
-          inputMode={field === 'quantidade_disponivel' ? 'numeric' : undefined}
-          pattern={field === 'quantidade_disponivel' ? '[0-9]*' : undefined}
+          type={type}
           value={editValue}
-          onFocus={(e) => {
-            if (field === 'quantidade_disponivel') e.target.select();
-          }}
-          onChange={(e) => {
-            const novoValor = e.target.value;
-            if (field === 'quantidade_disponivel') {
-              if (/^\d*$/.test(novoValor)) setEditValue(novoValor);
-              return;
-            }
-            setEditValue(novoValor);
-          }}
+          onChange={(e) => setEditValue(e.target.value)}
           onBlur={() => saveEditing(item.id, field, val)}
           onKeyDown={(e) => handleKeyDown(e, item.id, field, val)}
           onClick={(e) => {
@@ -323,106 +265,95 @@ export default function VisaoGeralEstoque({ perfil }) {
     );
   };
 
-  // Índice de texto calculado apenas quando os dados do estoque mudam.
-  // Evita executar toLowerCase em vários campos de todos os materiais a cada tecla.
-  const estoqueIndexado = useMemo(() => estoque.map((item) => ({
-    item,
-    textoPesquisa: [
-      item.desenho_sap,
-      item.fabricante,
-      item.fabricante_manual,
-      item.descricao,
-      item.wbs,
-      item.fornecedor,
-      item.nf_entrada,
-      item.nome_projeto,
-      item.referencia,
-    ]
-      .filter(Boolean)
-      .map((valor) => String(valor).toLowerCase())
-      .join('\u0000'),
-  })), [estoque]);
+  const verificaFiltroAvancado = (valorItem, valorFiltro) => {
+    if (!valorFiltro) return true;
+    
+    // Se for Intervalo (Range) ex: "123 - 456"
+    if (valorFiltro.includes(' - ')) {
+      const [de, ate] = valorFiltro.split(' - ');
+      const val = String(valorItem).toUpperCase();
+      const limiteInf = de ? String(de).toUpperCase() : null;
+      const limiteSup = ate ? String(ate).toUpperCase() : null;
 
-  // Filtragem e indicadores são calculados juntos e só quando um dado relevante
-  // muda. Abrir modais, editar uma célula ou mudar de página não percorre os
-  // aproximadamente 22 mil registros novamente.
-  const {
-    estoqueFiltrado,
-    kpiTotalItens,
-    kpiReservados,
-    kpiDisponiveis,
-    kpiValorTotal,
-  } = useMemo(() => {
-    const filtrados = [];
-    let totalItens = 0;
-    let totalReservados = 0;
-    let valorTotal = 0;
-    const termo = termoPesquisaAplicado.toLowerCase();
-    const filtros = filtrosAvancados;
+      if (limiteInf && limiteSup) return val >= limiteInf && val <= limiteSup;
+      if (limiteInf) return val >= limiteInf;
+      if (limiteSup) return val <= limiteSup;
+    }
+    
+    // Se forem Múltiplas Tags separadas por vírgula
+    const tagsArray = valorFiltro.split(',');
+    return tagsArray.includes(String(valorItem));
+  };
 
-    for (const registro of estoqueIndexado) {
-      const item = registro.item;
-
-      // 1. Filtro da Filial Global (Header)
-      if (estoqueAtual && estoqueAtual !== 'TODOS') {
-        const filialDoItem = item.filial_id || item.filial;
-        if (filialDoItem !== estoqueAtual) continue;
-      }
-
-      // 2. Filtros Avançados (Modal)
-      const fab = item.fabricante || item.fabricante_manual || '';
-      if (!verificaFiltroAvancado(item.desenho_sap, filtros.sap)) continue;
-      if (!verificaFiltroAvancado(item.wbs, filtros.wbs)) continue;
-      if (!verificaFiltroAvancado(item.nf_entrada, filtros.nf)) continue;
-      if (!verificaFiltroAvancado(item.documento_compras, filtros.pedido)) continue;
-      if (!verificaFiltroAvancado(fab, filtros.fabricante)) continue;
-      if (!verificaFiltroAvancado(item.fornecedor, filtros.fornecedor)) continue;
-      if (!verificaFiltroAvancado(item.referencia, filtros.referencia)) continue;
-
-      // Status do Saldo (Especial do Modal)
-      if (filtros.status_saldo !== 'TODOS') {
-        const reservado = Number(item.quantidade_reservada) || 0;
-        const saldoAtual = Number(item.quantidade_disponivel) || 0;
-        const saldoLivre = Math.max(0, saldoAtual - reservado);
-
-        if (filtros.status_saldo === 'COM_SALDO' && saldoLivre <= 0) continue;
-        if (filtros.status_saldo === 'ZERADOS' && saldoLivre > 0) continue;
-        if (filtros.status_saldo === 'TRANSFERENCIAS' && !item.is_transferencia && !item.isTransferencia) continue;
-      }
-
-      // 3. Pesquisa Rápida por Texto
-      if (termo && !registro.textoPesquisa.includes(termo)) continue;
-
-      filtrados.push(item);
-      const quantidade = Number(item.quantidade_disponivel) || 0;
-      const reservado = Number(item.quantidade_reservada) || 0;
-      totalItens += quantidade;
-      totalReservados += reservado;
-      valorTotal += quantidade * (Number(item.valor_unitario) || 0);
+  // ✨ APLICAÇÃO DE TODOS OS FILTROS AO MESMO TEMPO
+  const estoqueFiltrado = estoque.filter(item => {
+    // 1. Filtro da Filial Global (Header)
+    if (estoqueAtual && estoqueAtual !== 'TODOS') {
+      const filialDoItem = item.filial_id || item.filial;
+      if (filialDoItem !== estoqueAtual) return false;
     }
 
-    return {
-      estoqueFiltrado: filtrados,
-      kpiTotalItens: totalItens,
-      kpiReservados: totalReservados,
-      kpiDisponiveis: Math.max(0, totalItens - totalReservados),
-      kpiValorTotal: valorTotal,
-    };
-  }, [estoqueIndexado, estoqueAtual, filtrosAvancados, termoPesquisaAplicado]);
+    // 2. Filtros Avançados (Modal)
+    const fab = item.fabricante || item.fabricante_manual || '';
+    if (!verificaFiltroAvancado(item.desenho_sap, filtrosAvancados.sap)) return false;
+    if (!verificaFiltroAvancado(item.wbs, filtrosAvancados.wbs)) return false;
+    if (!verificaFiltroAvancado(item.nf_entrada, filtrosAvancados.nf)) return false;
+    if (!verificaFiltroAvancado(item.documento_compras, filtrosAvancados.pedido)) return false;
+    if (!verificaFiltroAvancado(fab, filtrosAvancados.fabricante)) return false;
+    if (!verificaFiltroAvancado(item.fornecedor, filtrosAvancados.fornecedor)) return false;
+    
+    // ✨ NOVO: Aplica a lógica matemática para o filtro da Referência
+    if (!verificaFiltroAvancado(item.referencia, filtrosAvancados.referencia)) return false;
+
+    // Status do Saldo (Especial do Modal)
+    if (filtrosAvancados.status_saldo !== 'TODOS') {
+      const reservado = Number(item.quantidade_reservada) || 0;
+      const saldoAtual = Number(item.quantidade_disponivel) || 0;
+      const saldoLivre = Math.max(0, saldoAtual - reservado);
+
+      if (filtrosAvancados.status_saldo === 'COM_SALDO' && saldoLivre <= 0) return false;
+      if (filtrosAvancados.status_saldo === 'ZERADOS' && saldoLivre > 0) return false;
+      if (filtrosAvancados.status_saldo === 'TRANSFERENCIAS' && !item.is_transferencia && !item.isTransferencia) return false;
+    }
+
+    // 3. Pesquisa Rápida por Texto
+    if (!termoPesquisa) return true;
+    const termo = termoPesquisa.toLowerCase();
+    return (
+      (item.desenho_sap && item.desenho_sap.toLowerCase().includes(termo)) ||
+      (item.fabricante && item.fabricante.toLowerCase().includes(termo)) || 
+      (item.fabricante_manual && item.fabricante_manual.toLowerCase().includes(termo)) || 
+      (item.descricao && item.descricao.toLowerCase().includes(termo)) ||
+      (item.wbs && item.wbs.toLowerCase().includes(termo)) ||
+      (item.fornecedor && item.fornecedor.toLowerCase().includes(termo)) ||
+      (item.nf_entrada && item.nf_entrada.toLowerCase().includes(termo)) ||
+      (item.nome_projeto && item.nome_projeto.toLowerCase().includes(termo)) ||
+      // ✨ Permite pesquisar por referência na barra de pesquisa rápida também
+      (item.referencia && item.referencia.toLowerCase().includes(termo)) 
+    );
+  });
+
+  const kpiTotalItens = estoqueFiltrado.reduce((acc, item) => acc + (Number(item.quantidade_disponivel) || 0), 0);
+  const kpiReservados = estoqueFiltrado.reduce((acc, item) => acc + (Number(item.quantidade_reservada) || 0), 0);
+  
+  const kpiDisponiveis = Math.max(0, kpiTotalItens - kpiReservados);
+  
+  const kpiValorTotal = estoqueFiltrado.reduce((acc, item) => {
+    const qtd = Number(item.quantidade_disponivel) || 0;
+    const valor = Number(item.valor_unitario) || 0;
+    return acc + (qtd * valor);
+  }, 0);
 
   const formatarQtd = (num) => new Intl.NumberFormat('pt-BR').format(num);
 
   useEffect(() => {
     setPaginaAtual(1); 
-  }, [termoPesquisaAplicado, estoqueAtual, filtrosAvancados]);
+  }, [termoPesquisa, estoqueAtual, filtrosAvancados]);
 
   const totalPaginas = Math.max(1, Math.ceil(estoqueFiltrado.length / itensPorPagina));
   const indexPrimeiroItem = (paginaAtual - 1) * itensPorPagina;
   const indexUltimoItem = Math.min(paginaAtual * itensPorPagina, estoqueFiltrado.length);
-  const estoquePaginado = useMemo(
-    () => estoqueFiltrado.slice(indexPrimeiroItem, paginaAtual * itensPorPagina),
-    [estoqueFiltrado, indexPrimeiroItem, paginaAtual, itensPorPagina]
-  );
+  const estoquePaginado = estoqueFiltrado.slice(indexPrimeiroItem, paginaAtual * itensPorPagina);
 
   const handleExportarExcel = async () => {
     showLoading("A Gerar Excel", "Por favor, aguarde enquanto compilamos os dados do estoque...");
@@ -611,13 +542,14 @@ export default function VisaoGeralEstoque({ perfil }) {
                 <th style={{ padding: '16px', borderBottom: '1px solid #e2e8f0' }}>FILIAL</th>
                 <th style={{ padding: '16px', borderBottom: '1px solid #e2e8f0' }}>DEPÓSITO</th>
                 <th style={{ padding: '16px', borderBottom: '1px solid #e2e8f0' }}>ALOCAÇÃO</th>
+                {podeExcluir && <th style={{ padding: '16px', borderBottom: '1px solid #e2e8f0', width: '100px', textAlign: 'center' }}>AÇÕES</th>}
               </tr>
             </thead>
             <tbody>
               {carregando ? (
-                <tr><td colSpan="19" style={{ textAlign: 'center', padding: '40px', color: '#94a3b8' }}><Loader2 className="animate-spin" size={28} style={{ margin: '0 auto' }} /></td></tr>
+                <tr><td colSpan={podeExcluir ? 20 : 19} style={{ textAlign: 'center', padding: '40px', color: '#94a3b8' }}><Loader2 className="animate-spin" size={28} style={{ margin: '0 auto' }} /></td></tr>
               ) : estoqueFiltrado.length === 0 ? (
-                <tr><td colSpan="19" style={{ textAlign: 'center', padding: '40px', color: '#94a3b8' }}><PackageOpen size={48} style={{ opacity: 0.3, display: 'block', margin: '0 auto 12px auto' }} /> Nenhum material encontrado com estes filtros.</td></tr>
+                <tr><td colSpan={podeExcluir ? 20 : 19} style={{ textAlign: 'center', padding: '40px', color: '#94a3b8' }}><PackageOpen size={48} style={{ opacity: 0.3, display: 'block', margin: '0 auto 12px auto' }} /> Nenhum material encontrado com estes filtros.</td></tr>
               ) : (
                 estoquePaginado.map(item => {
                   const isTransferido = item.is_transferencia || item.isTransferencia;
@@ -740,6 +672,23 @@ export default function VisaoGeralEstoque({ perfil }) {
                       <td style={{ padding: '12px 16px', fontSize: '0.85rem' }}>
                         <CelulaEditavel item={item} field="alocacao" style={{ color: '#3b82f6', fontFamily: 'monospace', fontWeight: '600' }} />
                       </td>
+                      {podeExcluir && (
+                        <td style={{ padding: '10px 12px', textAlign: 'center' }}>
+                          <button
+                            type="button"
+                            className="btn-excluir-estoque"
+                            title="Inativar este item do estoque"
+                            aria-label={`Inativar item ${item.part_number || item.desenho_sap || item.id}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setItemParaExcluir(item);
+                            }}
+                          >
+                            <Trash2 size={16} />
+                            <span>Excluir</span>
+                          </button>
+                        </td>
+                      )}
                     </tr>
                   );
                 })
@@ -813,6 +762,56 @@ export default function VisaoGeralEstoque({ perfil }) {
         </div>
       )}
 
+      {itemParaExcluir && (
+        <div
+          className="modal-exclusao-estoque-overlay"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !excluindoItem) setItemParaExcluir(null);
+          }}
+        >
+          <section className="modal-exclusao-estoque" role="dialog" aria-modal="true" aria-labelledby="titulo-exclusao-estoque">
+            <div className="modal-exclusao-estoque-cabecalho">
+              <div className="modal-exclusao-estoque-icone"><Trash2 size={21} /></div>
+              <div>
+                <h3 id="titulo-exclusao-estoque">Confirmar exclusão do item</h3>
+                <p>Esta ação ficará registrada no histórico administrativo.</p>
+              </div>
+              <button
+                type="button"
+                className="btn-fechar-exclusao-estoque"
+                disabled={excluindoItem}
+                onClick={() => setItemParaExcluir(null)}
+                aria-label="Fechar"
+              >
+                <X size={21} />
+              </button>
+            </div>
+
+            <div className="modal-exclusao-estoque-detalhes">
+              <div><span>SAP / Desenho</span><strong>{itemParaExcluir.desenho_sap || '-'}</strong></div>
+              <div><span>Part Number</span><strong>{itemParaExcluir.part_number || '-'}</strong></div>
+              <div className="detalhe-largo"><span>Descrição</span><strong>{itemParaExcluir.descricao || '-'}</strong></div>
+              <div><span>Nota fiscal</span><strong>{itemParaExcluir.nf_entrada || '-'}</strong></div>
+              <div><span>Pedido de compra</span><strong>{itemParaExcluir.documento_compras || '-'}</strong></div>
+            </div>
+
+            <div className="aviso-exclusao-estoque">
+              <strong>O registro não será apagado fisicamente.</strong>
+              <span>Ele será inativado e deixará de aparecer nas operações do estoque. Se existir qualquer vínculo com uma solicitação, inclusive histórico ou Crossdocking, o servidor bloqueará a operação.</span>
+            </div>
+
+            <div className="modal-exclusao-estoque-acoes">
+              <button type="button" className="btn-cancelar-exclusao-estoque" disabled={excluindoItem} onClick={() => setItemParaExcluir(null)}>
+                Cancelar
+              </button>
+              <button type="button" className="btn-confirmar-exclusao-estoque" disabled={excluindoItem} onClick={confirmarExclusaoItem}>
+                {excluindoItem ? 'Verificando e excluindo...' : 'Confirmar exclusão'}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+
       {/* ✨ RENDERIZAÇÃO DO NOSSO NOVO MODAL */}
       <FiltroEstoque
         estoque={estoque}
@@ -826,3 +825,5 @@ export default function VisaoGeralEstoque({ perfil }) {
     </div>
   );
 }
+
+
