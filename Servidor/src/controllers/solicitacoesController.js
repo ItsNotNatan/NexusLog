@@ -197,9 +197,18 @@ const atualizarStatus = async (req, res) => {
   const { status, motivo_recusa, pl } = req.body;
 
   try {
-    await service.atualizarStatus(id, status, motivo_recusa, pl);
+    // O ID vem do JWT validado pelo middleware da rota. O serviço consulta
+    // novamente o cargo atual no PocketBase antes de aprovar uma urgência.
+    await service.atualizarStatus(id, status, motivo_recusa, pl, req.usuario?.id);
     res.status(200).json({ sucesso: true, mensagem: `Status updated para ${status}` });
   } catch (error) {
+    if (error.statusCode === 403 && error.code === 'URGENT_APPROVAL_ADMIN_ONLY') {
+      return res.status(403).json({
+        sucesso: false,
+        erro: error.message || 'Somente um Administrador pode aprovar solicitações urgentes.',
+      });
+    }
+
     console.error(`[Erro ao atualizar status da PS ${id}]:`, error);
     res.status(500).json({ sucesso: false, erro: 'Falha ao atualizar o status na base de dados.' });
   }
