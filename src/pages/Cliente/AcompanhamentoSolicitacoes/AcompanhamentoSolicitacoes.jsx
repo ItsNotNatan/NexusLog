@@ -162,6 +162,7 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
   const [carregandoDetalhes, setCarregandoDetalhes] = useState(null); 
   const [filtroStatus, setFiltroStatus] = useState("Todos");
   const [somentePrecisamAprovar, setSomentePrecisamAprovar] = useState(false);
+  const [somenteUrgentes, setSomenteUrgentes] = useState(false);
   const [linhaExpandida, setLinhaExpandida] = useState(null);
   const [anexosNovos, setAnexosNovos] = useState([]);
   
@@ -216,7 +217,9 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
     }
   } catch (erro) { }
 
-  const isOperador = String(usuarioLogado.cargo || '').toLowerCase().trim().includes('operador');
+  const cargoUsuario = String(usuarioLogado.cargo || '').toUpperCase().trim();
+  const isOperador = cargoUsuario.includes('OPERADOR');
+  const isAdmin = cargoUsuario === 'ADM';
   const listaFiltros = ["Todos", "Material", "Transfer. WBS", "Nota Fiscal", "Entrada", "Crossdocking", "Reintegração", "Robótica", "General Stock"];
 
   const mapEstoque = useMemo(() => {
@@ -564,7 +567,7 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
     };
   }, [estoqueAtual, perfil, showAlert]);
 
-  useEffect(() => { setPaginaAtual(1); }, [filtroAtivo, filtroStatus, somentePrecisamAprovar, termoPesquisaFiltro, filtrosAvancados, ordenacao]);
+  useEffect(() => { setPaginaAtual(1); }, [filtroAtivo, filtroStatus, somentePrecisamAprovar, somenteUrgentes, termoPesquisaFiltro, filtrosAvancados, ordenacao]);
 
   const getItensEnriquecidos = (linha) => {
     if (!linha.itensRaw) return [];
@@ -766,8 +769,11 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
     if (!resultadoWorker || resultadoWorker.version !== versaoDadosWorkerRef.current) return [];
     return resultadoWorker.indices
       .map((indice) => dadosTabela[indice])
-      .filter(Boolean);
-  }, [resultadoWorker, dadosTabela]);
+      .filter(Boolean)
+      // O filtro é aplicado após o Worker para manter o processamento atual
+      // e utilizar o mesmo indicador entregaUrgente exibido no badge da tabela.
+      .filter((item) => !somenteUrgentes || Boolean(item.entregaUrgente));
+  }, [resultadoWorker, dadosTabela, somenteUrgentes]);
 
   const kpis = useMemo(() => {
     let pendentes = 0;
@@ -1262,6 +1268,18 @@ export default function AcompanhamentoSolicitacoes({ perfil = "cliente" }) {
                 <AlertCircle size={15} />
                 Precisam aprovar
                 <span className="contador-filtro-aprovacao">{quantidadePrecisamAprovar}</span>
+              </button>
+            )}
+            {isAdmin && (
+              <button
+                type="button"
+                className={`btn-aba ${somenteUrgentes ? 'ativo' : ''}`}
+                onClick={() => setSomenteUrgentes((atual) => !atual)}
+                aria-pressed={somenteUrgentes}
+                title="Mostrar somente solicitações marcadas como urgentes"
+              >
+                <Zap size={15} color={somenteUrgentes ? '#ffffff' : '#ef4444'} fill={somenteUrgentes ? '#ffffff' : '#ef4444'} />
+                Somente urgentes
               </button>
             )}
             {listaFiltros.map((filtro) => (
