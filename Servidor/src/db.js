@@ -280,11 +280,25 @@ function paraData(valor) {
 // Texto vazio do PocketBase vira null, como era no Postgres.
 const txt = (valor) => (valor === '' || valor === undefined ? null : valor);
 
+// Itens inativados continuam guardados para auditoria, mas nao podem voltar
+// a aparecer em consultas operacionais nem ser selecionados por solicitacoes.
+function aplicarFiltroEstoqueAtivo(colecao, opcoes = {}) {
+  if (colecao !== 'estoque') return opcoes;
+
+  const filtroAtual = String(opcoes.filter || '').trim();
+  const filtroAtivo = 'excluido != true';
+  return {
+    ...opcoes,
+    filter: filtroAtual ? `(${filtroAtual}) && ${filtroAtivo}` : filtroAtivo,
+  };
+}
+
 // --------------------------------------------------------------- consultas
 // Lista tudo que casa com o filtro (o PocketBase pagina sozinho de 500 em 500).
 // Leituras idênticas simultaneas compartilham a chamada, sem cache apos a resposta.
 async function listar(colecao, opcoes = {}) {
-  const parametros = { batch: 500, ...opcoes };
+  const opcoesSeguras = aplicarFiltroEstoqueAtivo(colecao, opcoes);
+  const parametros = { batch: 500, ...opcoesSeguras };
   const serializado = serializarChaveConsulta(parametros);
   if (serializado === null) {
     return executarConsultaAutenticada(() =>
@@ -303,9 +317,10 @@ async function listar(colecao, opcoes = {}) {
 // a primeira pagina para conhecer o total e depois processamos pequenos lotes
 // paralelos, preservando filtros, ordenacao e todos os registros.
 async function listarPaginadoConcorrente(colecao, opcoes = {}, porPagina = 1000, concorrencia = 3) {
+  const opcoesSeguras = aplicarFiltroEstoqueAtivo(colecao, opcoes);
   const limitePagina = Math.max(1, Math.min(1000, Number(porPagina) || 1000));
   const limiteConcorrencia = Math.max(1, Math.min(4, Number(concorrencia) || 3));
-  const parametrosChave = serializarChaveConsulta({ opcoes, limitePagina, limiteConcorrencia });
+  const parametrosChave = serializarChaveConsulta({ opcoes: opcoesSeguras, limitePagina, limiteConcorrencia });
 
   const executarConsultaPaginada = () => executarConsultaAutenticada(async () => {
     const collection = pb.collection(colecao);
@@ -320,13 +335,13 @@ async function listarPaginadoConcorrente(colecao, opcoes = {}, porPagina = 1000,
     // concorrencias independentes acima do limite configurado.
     const primeiraPagina = await executarLeituraRelacionadaLimitada(() =>
       collection.getList(1, limitePagina, {
-        ...opcoes,
+        ...opcoesSeguras,
         skipTotal: false,
       })
     );
     const totalPaginas = Math.max(1, Number(primeiraPagina.totalPages) || 1);
     const registros = [...(primeiraPagina.items || [])];
-    const opcoesPaginasRestantes = { ...opcoes, skipTotal: true };
+    const opcoesPaginasRestantes = { ...opcoesSeguras, skipTotal: true };
 
     for (let primeira = 2; primeira <= totalPaginas; primeira += limiteConcorrencia) {
       const paginas = [];
@@ -358,23 +373,28 @@ async function listarPaginadoConcorrente(colecao, opcoes = {}, porPagina = 1000,
 
 // Uma pagina só, com o total - equivalente ao .range() + { count: 'exact' }.
 async function pagina(colecao, page, porPagina, opcoes = {}) {
-  const serializado = serializarChaveConsulta({ page, porPagina, opcoes });
+  const opcoesSeguras = aplicarFiltroEstoqueAtivo(colecao, opcoes);
+  const serializado = serializarChaveConsulta({ page, porPagina, opcoes: opcoesSeguras });
   if (serializado === null) {
     return executarConsultaAutenticada(() =>
-      pb.collection(colecao).getList(page, porPagina, opcoes)
+      pb.collection(colecao).getList(page, porPagina, opcoesSeguras)
     );
   }
   const chave = `pagina:${colecao}:${serializado}`;
   return executarLeituraCompartilhada(chave, colecao, () =>
-    executarConsultaAutenticada(() => pb.collection(colecao).getList(page, porPagina, opcoes))
+    executarConsultaAutenticada(() => pb.collection(colecao).getList(page, porPagina, opcoesSeguras))
   );
 }
 
 // Primeiro registro que casa, ou null. Substitui o .single() do Supabase.
 async function um(colecao, filtro, opcoes = {}) {
+  const filtroBase = String(filtro || '').trim();
+  const filtroSeguro = colecao === 'estoque'
+    ? (filtroBase ? `(${filtroBase}) && excluido != true` : 'excluido != true')
+    : filtro;
   return executarConsultaAutenticada(async () => {
     try {
-      return await pb.collection(colecao).getFirstListItem(filtro, opcoes);
+      return await pb.collection(colecao).getFirstListItem(filtroSeguro, opcoes);
     } catch (e) {
       if (e && e.status === 404) return null;
       throw e;
@@ -387,7 +407,9 @@ async function porId(colecao, id, opcoes = {}) {
   if (!id) return null;
   return executarConsultaAutenticada(async () => {
     try {
-      return await pb.collection(colecao).getOne(String(id), opcoes);
+      const registro = await pb.collection(colecao).getOne(String(id), opcoes);
+      if (colecao === 'estoque' && registro && registro.excluido === true) return null;
+      return registro;
     } catch (e) {
       if (e && e.status === 404) return null;
       throw e;
@@ -572,3 +594,5 @@ module.exports = {
   criar, criarVarios, atualizar, remover, removerOnde, atualizarOnde,
   emFila,
 };
+
+
