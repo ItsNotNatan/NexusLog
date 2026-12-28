@@ -18,12 +18,7 @@ const path = require('path');
 const fs = require('fs');
 const http = require('http');
 const jwt = require('jsonwebtoken');
-const { performance } = require('perf_hooks');
 const { Server } = require('socket.io');
-const db = require('./src/db');
-const estoqueService = require('./src/services/estoqueService');
-const solicitacoesService = require('./src/services/solicitacoesService');
-const recursosService = require('./src/monitoramento/metricasRecursos');
 const backupExcelService = require('./src/services/backupExcelService');
 
 const PORT_API = process.env.PORT_API || 3002;
@@ -237,10 +232,6 @@ app.use(cors({
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
-// Associa as consultas do PocketBase ao template da rota Express que as gerou.
-// Fica antes das rotas para cobrir todos os modulos sem alterar controllers.
-app.use('/api', db.middlewareContextoRequisicao);
-
 // =================================================================
 // 🔗 ROTAS DA API
 // =================================================================
@@ -252,60 +243,20 @@ app.use('/api/filiais', filiaisRoutes);
 app.use('/api/configuracoes', configuracoesRoutes);
 app.use('/api/arquivos', arquivosRoutes);
 
-// Endpoint de metricas restrito ao proprio computador. O monitor local consulta
-// esta rota por 127.0.0.1; nenhum outro computador da rede recebe esses dados.
-app.get('/api/monitor/metrics', async (req, res) => {
+// Monitoramento de metricas temporariamente desativado para reduzir trabalho
+// adicional no backend. A rota permanece para responder de forma explicita
+// aos monitores locais, sem consultar o PocketBase nem coletar dados.
+app.get('/api/monitor/metrics', (req, res) => {
   const endereco = req.socket && req.socket.remoteAddress;
   const acessoLocal = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(endereco);
   if (!acessoLocal) {
     return res.status(403).json({ sucesso: false, erro: 'Endpoint disponivel somente localmente.' });
   }
 
-  // Coleta CPU/memoria/Event Loop somente quando o painel pede metricas.
-  // A amostra compara este clique com o clique manual anterior.
-  const recursosSistema = recursosService.capturarMetricasRecursos();
-
-  const inicioEndpoint = performance.now();
-  let bancoMs = null;
-  let bancoOnline = false;
-  let erroBanco = null;
-  const inicioBanco = performance.now();
-
-  try {
-    // Consulta autenticada e real ao PocketBase, usando a colecao filiais.
-    await db.pagina('filiais', 1, 1, { fields: 'id' });
-    bancoMs = Number((performance.now() - inicioBanco).toFixed(1));
-    bancoOnline = true;
-  } catch (error) {
-    bancoMs = Number((performance.now() - inicioBanco).toFixed(1));
-    erroBanco = error && error.message ? error.message : 'Falha ao consultar o PocketBase.';
-  }
-
-  const processamentoApiMs = Number((performance.now() - inicioEndpoint).toFixed(1));
-  return res.json({
-    produto: 'NexusLog',
-    usuariosOnline: socketsPorUsuario.size,
-    servicos: {
-      api: 'online',
-      pocketbase: bancoOnline ? 'online' : 'offline',
-    },
-    latencia: {
-      processamentoApiMs,
-      bancoMs,
-    },
-    // Metricas acumuladas desde a ultima inicializacao do backend.
-    // O endpoint inteiro ja e restrito a requisicoes locais.
-    bancoConsultas: db.obterMetricasConsultas(),
-    // Separa busca no banco, calculo de reservas e custo da resposta HTTP.
-    estoqueDesempenho: estoqueService.obterMetricasDesempenhoEstoque(),
-    // Diagnostico manual de CPU, memoria e Event Loop do servidor/VM.
-    recursosSistema,
-    // Etapas da geracao do backup Excel; sem alterar a rotina automatica.
-    backupExcelDesempenho: backupExcelService.obterMetricasDesempenhoBackupExcel(),
-    // Diagnostico por etapa das criacoes de solicitacoes (inclui espera na fila).
-    solicitacoesCriacaoDesempenho: solicitacoesService.obterMetricasDesempenhoCriacaoSolicitacao(),
-    uptimeSegundos: Math.floor(process.uptime()),
-    erroBanco,
+  return res.status(503).json({
+    sucesso: false,
+    metricasAtivadas: false,
+    mensagem: 'Coleta de metricas temporariamente desativada.',
   });
 });
 
