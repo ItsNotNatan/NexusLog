@@ -30,6 +30,7 @@ const VisaoGeralEstoque = React.lazy(() => import('./pages/Logistica/VisaoGeralE
 const TransferenciaEstoque = React.lazy(() => import('./pages/Logistica/TransferenciaEstoque/TransferenciaEstoque'));
 const AproveitamentoEstoque = React.lazy(() => import('./pages/Logistica/AproveitamentoEstoque/AproveitamentoEstoque'));
 const TransferenciaWBSLote = React.lazy(() => import('./pages/Logistica/TransferenciaWBSLote/TransferenciaWBSLote'));
+const RelatorioEmbarque = React.lazy(() => import('./pages/Logistica/RelatorioEmbarque/RelatorioEmbarque'));
 
 // --- CLIENTE ---
 const FazerSolicitacao = React.lazy(() => import('./pages/Cliente/FazerSolicitacao/FazerSolicitacao'));
@@ -95,6 +96,7 @@ export const router = createBrowserRouter([
           { path: 'painel', element: Lazy(AcompanhamentoSolicitacoes, { perfil: 'logistica' }) },
           { path: 'visao-geral', element: Lazy(VisaoGeralEstoque) },
           { path: 'transferencia-estoque', element: Lazy(TransferenciaEstoque) },
+          { path: 'relatorio-embarque', element: Lazy(RelatorioEmbarque) },
 
           // Rotas de acesso a Líder e ADM
           {
