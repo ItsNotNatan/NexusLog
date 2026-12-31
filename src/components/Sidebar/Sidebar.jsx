@@ -3,7 +3,7 @@ import { NavLink, useNavigate } from 'react-router-dom';
 import './Sidebar.css';
 import {
   LayoutDashboard, ListTodo, PackagePlus, Archive, Download, FileSpreadsheet, Settings, Hexagon,
-  ClipboardEdit, Boxes, FileClock, Waypoints, ClipboardList, Home, Lock, ArrowLeftRight, PackageCheck
+  ClipboardEdit, Boxes, FileClock, Waypoints, ClipboardList, Home, Lock, ArrowLeftRight, PackageCheck, Truck
 } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
 
@@ -22,6 +22,7 @@ export default function Sidebar({ modulo }) {
   const menuLogistica = [
     { path: '/logistica/PainelAprovacao', label: 'Painel de Aprovação', icon: <ListTodo size={20} />, roles: ['ADM', 'LIDER'] },
     { path: '/logistica/painel', label: 'Painel Geral', icon: <ClipboardList size={20} />, roles: ['ADM', 'LIDER', 'OPERADOR'] },
+    { path: '/logistica/relatorio-embarque', label: 'Relatório de Embarque', icon: <Truck size={20} />, roles: ['ADM', 'LIDER', 'OPERADOR'] },
     { path: '/logistica/rota-coleta', label: 'Rota de Coleta', icon: <Waypoints size={20} />, roles: ['ADM', 'LIDER'] },
     { path: '/logistica/formatacao-sap', label: 'Formatação SAP', icon: <FileSpreadsheet size={20} />, roles: ['ADM', 'LIDER', 'OPERADOR'] },
     { path: '/logistica/transferencia-estoque', label: 'Transferência de Estoque', icon: <ArrowLeftRight size={20} />, roles: ['ADM', 'LIDER', 'OPERADOR'] },
