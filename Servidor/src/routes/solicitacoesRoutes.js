@@ -7,6 +7,14 @@ const router = express.Router();
 const ctrl = require('../controllers/solicitacoesController');
 const verificarToken = require('../middlewares/authMiddleware');
 
+const autorizarLogistica = (req, res, next) => {
+  const cargo = String(req.usuario?.cargo || '').toUpperCase();
+  if (!['ADM', 'LIDER', 'OPERADOR'].includes(cargo)) {
+    return res.status(403).json({ sucesso: false, erro: 'Acesso permitido somente à equipe de logística.' });
+  }
+  return next();
+};
+
 // ==========================================================
 // 🟢 ROTAS PÚBLICAS (CLIENTE PODE USAR SEM LOGIN)
 // ==========================================================
@@ -34,6 +42,8 @@ router.patch('/:id/status', verificarToken, ctrl.atualizarStatus);
 router.patch('/:id/local', verificarToken, ctrl.atualizarLocalizacao);
 router.patch('/:id/observacoes-logistica', verificarToken, ctrl.atualizarObservacoesLogistica);
 router.delete('/anexo/:anexoId', verificarToken, ctrl.removerAnexo);
+router.get('/relatorio-embarque/packing-lists', verificarToken, autorizarLogistica, ctrl.listarPackingListsEmbarque);
+router.post('/relatorio-embarque/dados', verificarToken, autorizarLogistica, ctrl.obterDadosRelatorioEmbarque);
 
 router.get('/demandas/estoque/:estoqueId', ctrl.listarDemandasPorEstoque);
 
