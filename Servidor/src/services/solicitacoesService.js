@@ -2057,10 +2057,191 @@ const listarDemandasPorEstoque = async (estoqueId) => {
   return { demandas, edicoes };
 };
 
+
+// ===================== RELATORIO DE EMBARQUE =====================
+// Um PL so pode ser listado/impresso se o proprio PL e a solicitacao
+// vinculada estiverem em um estado aprovado. A validacao e repetida no POST
+// para impedir que um PL cancelado depois da selecao seja impresso.
+const STATUS_APROVADOS_RELATORIO_EMBARQUE = new Set(['Em Separação', 'Concluído']);
+const CAMPOS_SOLICITACAO_RELATORIO_EMBARQUE = [
+  'id', 'ps', 'pl', 'nome_solicitante', 'tipo', 'status', 'filial_origem_id',
+  'wbs_origem', 'wbs_destino', 'destino', 'data_aprovacao_pl', 'created_at',
+  'data_entrega',
+].join(',');
+const CAMPOS_ITEM_RELATORIO_EMBARQUE = [
+  'id', 'solicitacao_id', 'material_id', 'estoque_id',
+  'desenho_sap_manual', 'part_number_manual', 'descricao_manual',
+  'quantidade_solicitada', 'unidade_medida_manual', 'valor_unitario_manual',
+  'fabricante', 'fornecedor', 'referencia', 'nf_entrada', 'wbs_element',
+  'nome_projeto', 'documento_compras', 'centro', 'deposito', 'alocacao', 'created_at',
+].join(',');
+
+function criarErroRelatorioEmbarque(mensagem, statusCode = 400) {
+  const erro = new Error(mensagem);
+  erro.statusCode = statusCode;
+  erro.publicMessage = mensagem;
+  erro.code = 'RELATORIO_EMBARQUE_INVALIDO';
+  return erro;
+}
+
+const listarPackingListsAprovadasParaEmbarque = async (page = 1, limit = 50, busca = '') => {
+  const paginaAtual = Math.max(1, Math.floor(Number(page) || 1));
+  const limitePagina = Math.min(100, Math.max(10, Math.floor(Number(limit) || 50)));
+  const numeroBusca = String(busca || '').replace(/\D/g, '');
+
+  const parametros = {
+    separacao: 'Em Separação',
+    concluido: 'Concluído',
+  };
+  let filtro = '(status = {:separacao} || status = {:concluido})';
+  if (numeroBusca) {
+    filtro = `(${filtro}) && numero_pl = {:numero}`;
+    parametros.numero = Number(numeroBusca);
+  }
+
+  // packing_lists possui created_at, mas nao possui updated_at no schema atual.
+  const resultado = await db.pagina('packing_lists', paginaAtual, limitePagina, {
+    filter: db.f(filtro, parametros),
+    sort: '-numero_pl',
+    fields: 'id,numero_pl,solicitacao_id,status,created_at',
+  });
+
+  const solicitacaoIds = [...new Set(
+    (resultado.items || []).map((pl) => pl.solicitacao_id).filter(Boolean).map(String)
+  )];
+  const solicitacoes = solicitacaoIds.length > 0
+    ? await db.listarPorIds('solicitacoes', 'id', solicitacaoIds, {
+        fields: CAMPOS_SOLICITACAO_RELATORIO_EMBARQUE,
+      })
+    : [];
+  const solicitacoesPorId = new Map(solicitacoes.map((solicitacao) => [String(solicitacao.id), solicitacao]));
+
+  const aprovadas = (resultado.items || [])
+    .map((pl) => ({ pl, solicitacao: solicitacoesPorId.get(String(pl.solicitacao_id || '')) }))
+    .filter(({ pl, solicitacao }) => (
+      solicitacao &&
+      STATUS_APROVADOS_RELATORIO_EMBARQUE.has(String(solicitacao.status || '')) &&
+      String(solicitacao.tipo || '').toLowerCase() !== 'cancelado' &&
+      STATUS_APROVADOS_RELATORIO_EMBARQUE.has(String(pl.status || ''))
+    ))
+    .map(({ pl, solicitacao }) => ({
+      id: pl.id,
+      numero_pl: pl.numero_pl,
+      status: pl.status,
+      created_at: pl.created_at,
+      solicitacao_id: solicitacao.id,
+      ps: solicitacao.ps || '-',
+      solicitante: solicitacao.nome_solicitante || '-',
+      tipo: solicitacao.tipo || '-',
+      filial: solicitacao.filial_origem_id || '-',
+      wbs_origem: solicitacao.wbs_origem || '-',
+      wbs_destino: solicitacao.wbs_destino || '-',
+      data_aprovacao_pl: solicitacao.data_aprovacao_pl || null,
+      data_entrega: solicitacao.data_entrega || null,
+    }));
+
+  return {
+    dados: aprovadas,
+    // O total e o total de PLs que atendem o status do proprio registro.
+    // O resultado pode ter menos registros apos validar o status da solicitacao.
+    total: Number(resultado.totalItems) || 0,
+    page: paginaAtual,
+    limit: limitePagina,
+    totalPages: Number(resultado.totalPages) || 1,
+  };
+};
+
+const obterDadosRelatorioEmbarque = async (idsRecebidos = []) => {
+  if (!Array.isArray(idsRecebidos)) {
+    throw criarErroRelatorioEmbarque('Selecione um ou mais PLs para gerar o relatório.');
+  }
+
+  const ids = [...new Set(idsRecebidos.map((id) => String(id || '').trim()).filter(Boolean))];
+  if (ids.length === 0) {
+    throw criarErroRelatorioEmbarque('Selecione um ou mais PLs para gerar o relatório.');
+  }
+  if (ids.length > 100) {
+    throw criarErroRelatorioEmbarque('Selecione no máximo 100 PLs por relatório.');
+  }
+
+  const packingLists = await db.listarPorIds('packing_lists', 'id', ids, {
+    fields: 'id,numero_pl,solicitacao_id,status,created_at',
+  });
+  if (packingLists.length !== ids.length) {
+    throw criarErroRelatorioEmbarque('Um ou mais PLs selecionados não existem mais. Atualize a lista e tente novamente.', 404);
+  }
+
+  const solicitacaoIds = [...new Set(packingLists.map((pl) => String(pl.solicitacao_id || '')).filter(Boolean))];
+  const solicitacoes = solicitacaoIds.length > 0
+    ? await db.listarPorIds('solicitacoes', 'id', solicitacaoIds, {
+        fields: CAMPOS_SOLICITACAO_RELATORIO_EMBARQUE,
+      })
+    : [];
+  const solicitacoesPorId = new Map(solicitacoes.map((solicitacao) => [String(solicitacao.id), solicitacao]));
+
+  const selecionadosValidados = packingLists.map((pl) => {
+    const solicitacao = solicitacoesPorId.get(String(pl.solicitacao_id || ''));
+    const aprovado = (
+      solicitacao &&
+      STATUS_APROVADOS_RELATORIO_EMBARQUE.has(String(solicitacao.status || '')) &&
+      String(solicitacao.tipo || '').toLowerCase() !== 'cancelado' &&
+      STATUS_APROVADOS_RELATORIO_EMBARQUE.has(String(pl.status || ''))
+    );
+
+    if (!aprovado) {
+      throw criarErroRelatorioEmbarque(
+        `O PL #${pl.numero_pl || '?'} não está aprovado ou foi cancelado. Atualize a lista antes de gerar o PDF.`
+      );
+    }
+    return { pl, solicitacao };
+  });
+
+  const itens = solicitacaoIds.length > 0
+    ? await db.listarPorIds('solicitacoes_itens', 'solicitacao_id', solicitacaoIds, {
+        fields: CAMPOS_ITEM_RELATORIO_EMBARQUE,
+        sort: 'created_at',
+      })
+    : [];
+  const itensPorSolicitacao = new Map();
+  for (const item of itens) {
+    const chave = String(item.solicitacao_id || '');
+    if (!itensPorSolicitacao.has(chave)) itensPorSolicitacao.set(chave, []);
+    itensPorSolicitacao.get(chave).push(item);
+  }
+
+  return selecionadosValidados
+    .sort((a, b) => Number(a.pl.numero_pl || 0) - Number(b.pl.numero_pl || 0))
+    .map(({ pl, solicitacao }) => ({
+      id: pl.id,
+      numero_pl: pl.numero_pl,
+      status: pl.status,
+      created_at: pl.created_at,
+      solicitacao: {
+        id: solicitacao.id,
+        ps: solicitacao.ps || '-',
+        pl: solicitacao.pl || (pl.numero_pl ? `PL #${pl.numero_pl}` : '-'),
+        solicitante: solicitacao.nome_solicitante || '-',
+        tipo: solicitacao.tipo || '-',
+        status: solicitacao.status || '-',
+        filial: solicitacao.filial_origem_id || '-',
+        wbs_origem: solicitacao.wbs_origem || '-',
+        wbs_destino: solicitacao.wbs_destino || '-',
+        destino: solicitacao.destino || '-',
+        data_aprovacao_pl: solicitacao.data_aprovacao_pl || null,
+        data_entrega: solicitacao.data_entrega || null,
+        created_at: solicitacao.created_at || null,
+      },
+      itens: itensPorSolicitacao.get(String(solicitacao.id)) || [],
+    }));
+};
+
+
 module.exports = {
   listarSolicitacoes, obterSolicitacaoDetalhada, criarMaterial, criarTransferencia, criarEntrada, atualizarLocalizacao,
   criarCrossdocking, criarNotaFiscal, criarReintegracao, cancelarPL, atualizarStatus, atualizarObservacoesLogistica, deletarAnexo, reverterItemParaEstoque,
   buscarHistoricoItem, salvarAnexosExtras, atualizarItensDaSolicitacao, listarDemandasPorEstoque,
   criarRobotica, criarGeneralStock,
-  obterMetricasDesempenhoCriacaoSolicitacao
+  obterMetricasDesempenhoCriacaoSolicitacao,
+  listarPackingListsAprovadasParaEmbarque,
+  obterDadosRelatorioEmbarque
 };
