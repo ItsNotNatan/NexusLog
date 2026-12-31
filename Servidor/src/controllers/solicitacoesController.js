@@ -197,18 +197,9 @@ const atualizarStatus = async (req, res) => {
   const { status, motivo_recusa, pl } = req.body;
 
   try {
-    // O ID vem do JWT validado pelo middleware da rota. O serviço consulta
-    // novamente o cargo atual no PocketBase antes de aprovar uma urgência.
-    await service.atualizarStatus(id, status, motivo_recusa, pl, req.usuario?.id);
+    await service.atualizarStatus(id, status, motivo_recusa, pl);
     res.status(200).json({ sucesso: true, mensagem: `Status updated para ${status}` });
   } catch (error) {
-    if (error.statusCode === 403 && error.code === 'URGENT_APPROVAL_ADMIN_ONLY') {
-      return res.status(403).json({
-        sucesso: false,
-        erro: error.message || 'Somente um Administrador pode aprovar solicitações urgentes.',
-      });
-    }
-
     console.error(`[Erro ao atualizar status da PS ${id}]:`, error);
     res.status(500).json({ sucesso: false, erro: 'Falha ao atualizar o status na base de dados.' });
   }
@@ -349,6 +340,37 @@ const listarDemandasPorEstoque = async (req, res) => {
   }
 };
 
+
+const listarPackingListsEmbarque = async (req, res) => {
+  try {
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(100, Math.max(10, parseInt(req.query.limit, 10) || 50));
+    const busca = String(req.query.busca || '').trim();
+    const resultado = await service.listarPackingListsAprovadasParaEmbarque(page, limit, busca);
+    res.status(200).json({ sucesso: true, ...resultado });
+  } catch (error) {
+    console.error('[Erro ao listar PLs para Relatório de Embarque]:', error);
+    res.status(500).json({ sucesso: false, erro: 'Falha ao buscar os PLs aprovados.' });
+  }
+};
+
+const obterDadosRelatorioEmbarque = async (req, res) => {
+  try {
+    const dados = await service.obterDadosRelatorioEmbarque(req.body?.ids);
+    res.status(200).json({ sucesso: true, dados });
+  } catch (error) {
+    const status = Number(error?.statusCode);
+    const statusHttp = Number.isInteger(status) && status >= 400 && status < 500 ? status : 500;
+    console.error('[Erro ao preparar dados do Relatório de Embarque]:', error);
+    res.status(statusHttp).json({
+      sucesso: false,
+      erro: statusHttp < 500
+        ? (error.publicMessage || error.message)
+        : 'Falha ao preparar os dados do relatório de embarque.',
+    });
+  }
+};
+
 module.exports = {
   listar,
   obterDetalhes,
@@ -369,5 +391,7 @@ module.exports = {
   atualizarItens,
   listarDemandasPorEstoque,
   criarRobotica,
-  criarGeneralStock
+  criarGeneralStock,
+  listarPackingListsEmbarque,
+  obterDadosRelatorioEmbarque
 };
